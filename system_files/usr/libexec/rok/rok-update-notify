@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# rok-update-notify — "Restart to finish updating" message, like Windows: once per new update
+# (uupd stages it in the background; it takes effect at the next restart, never forced).
+# Runs as the user: rok-update-notify.path (an update was just staged) and at login.
+set -uo pipefail
+staged=/run/ostree/staged-deployment
+[[ -e "${staged}" ]] || exit 0
+state="${XDG_STATE_HOME:-${HOME}/.local/state}/rok"; mkdir -p "${state}"
+id=$(stat -c %Y "${staged}")
+[[ "$(cat "${state}/update-notified" 2>/dev/null)" == "${id}" ]] && exit 0
+echo "${id}" > "${state}/update-notified"
+ver=$(rpm-ostree status --json 2>/dev/null | python3 -c 'import json,sys
+for d in json.load(sys.stdin).get("deployments", []):
+    if d.get("staged"): print(d.get("version") or ""); break' 2>/dev/null)
+answer=$(notify-send --app-name="Updates" --icon=software-update-urgent --wait \
+    --action=restart="Restart now" --action=open="Later" \
+    "Restart to finish updating" \
+    "ROK OS ${ver:+${ver} }is ready. Save your work, then restart. Your PC keeps working until then." 2>/dev/null)
+case "${answer}" in
+    restart) systemctl reboot ;;
+    open)    : ;;
+esac
+exit 0

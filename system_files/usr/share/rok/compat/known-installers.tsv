@@ -1,0 +1,30 @@
+# Known Windows installers → where they run best on ROK OS. Read by rok-run (first match wins).
+# pattern (shell glob, lower-case file name) <TAB> action <TAB> value <TAB> program name <TAB> reason
+# actions: winenv = offer the Windows Environment; app = offer the native app (value: Flathub id);
+#          builtin = already part of ROK OS (value: command to start it)
+# Results behind each line: docs/COMPAT.md.
+acrordr*	winenv	-	Adobe Acrobat Reader	Its installer does not work with Wine. ANAF PDF forms need Adobe Reader.
+readerdc*	winenv	-	Adobe Acrobat Reader	Its installer does not work with Wine. ANAF PDF forms need Adobe Reader.
+acrobat*	winenv	-	Adobe Acrobat	Its installer does not work with Wine.
+officesetup*	winenv	-	Microsoft 365 (Word, Excel, PowerPoint, Outlook)	Microsoft's Office installer does not work with Wine.
+setup*office*	winenv	-	Microsoft Office	Microsoft's Office installer does not work with Wine.
+msteams*	winenv	-	Microsoft Teams	Teams is only sold as a Microsoft Store package, which Wine cannot install.
+teamssetup*	winenv	-	Microsoft Teams	Teams is only sold as a Microsoft Store package, which Wine cannot install.
+teamsbootstrapper*	winenv	-	Microsoft Teams	Teams is only sold as a Microsoft Store package, which Wine cannot install.
+spotify*	app	com.spotify.Client	Spotify	The official Spotify app for Linux is ready to install and updates itself.
+signal*	app	org.signal.Signal	Signal	The official Signal app for Linux is ready to install and updates itself.
+opera*	app	com.opera.Opera	Opera	The official Opera browser for Linux is ready to install and updates itself.
+whatsapp*	app	com.rtosta.zapzap	WhatsApp	WhatsApp for Windows comes only from the Microsoft Store. ZapZap opens the official WhatsApp in its own window.
+tsetup*	app	org.telegram.desktop	Telegram	The official Telegram app for Linux is ready to install and updates itself.
+telegram*	app	org.telegram.desktop	Telegram	The official Telegram app for Linux is ready to install and updates itself.
+zoominstaller*	app	us.zoom.Zoom	Zoom	The official Zoom app for Linux is ready to install and updates itself.
+discordsetup*	app	dev.vencord.Vesktop	Discord	Vesktop is Discord for Linux, with screen sharing with sound.
+vlc-*	app	org.videolan.VLC	VLC media player	The Linux version of VLC is ready to install and updates itself.
+gimp-*	app	org.gimp.GIMP	GIMP	The Linux version of GIMP is ready to install and updates itself.
+obs-studio-*	app	com.obsproject.Studio	OBS Studio	The Linux version of OBS Studio records and streams with your graphics card.
+thunderbird*	app	org.mozilla.Thunderbird	Thunderbird	The Linux version of Thunderbird is ready to install and updates itself.
+anydesk*	app	com.anydesk.Anydesk	AnyDesk	The Linux version of AnyDesk can share and control the ROK OS desktop.
+rustdesk*	app	com.rustdesk.RustDesk	RustDesk	The Linux version of RustDesk can share and control the ROK OS desktop.
+steamsetup*	builtin	steam	Steam	Steam is already part of ROK OS.
+slacksetup*	app	com.slack.Slack	Slack	The official Slack app for Linux is ready to install and updates itself.
+slack*	app	com.slack.Slack	Slack	The official Slack app for Linux is ready to install and updates itself.

@@ -1,0 +1,5 @@
+# ROK OS (2026-12-16): play the ROK startup sound when the desktop starts, like Windows does.
+# Plasma ships this event with no action; users can turn it off in System Settings > Notifications >
+# Plasma Workspace > Login. Everything else keeps Plasma's defaults.
+[Event/startkde]
+Action=Sound

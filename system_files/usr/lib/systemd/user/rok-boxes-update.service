@@ -1,0 +1,9 @@
+[Unit]
+Description=Update programs in the ROK app boxes (Install a Program, Claude)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-boxes-update
+Nice=19
+IOSchedulingClass=idle

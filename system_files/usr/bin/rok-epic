@@ -1,0 +1,882 @@
+#!/usr/bin/python3 -I
+"""rok-epic — Epic Games on ROK OS, without a launcher to learn.
+
+Click "Epic Games" in Start: Epic's sign-in page opens (Epic's own page, inside this window), then
+your library. Install downloads the game, runs the Windows parts it lists (Visual C++ and similar)
+and puts it in Start and on the desktop. Play starts it with Proton through rok-run (games folder,
+sandbox, game mode, umu-protonfixes fixes for that game). Games Epic sells for the EA app (Mass
+Effect, Battlefield…) open in the EA app, which ROK OS installs into the games folder first.
+
+Back end: legendary (GPL-3.0, Fedora package; the Epic client Heroic builds on).
+
+Files: sign-in   ~/.config/rok/epic/legendary/user.json (only this user can read it)
+       games     ~/Games/Epic/<game>
+       records   ~/.config/rok/epic/installed.json, covers ~/.local/share/rok/epic/covers
+
+  rok-epic               open the window
+  rok-epic --play <app>  start an installed game (Start-menu and desktop icons use this)
+  rok-epic --list        print the installed games (support)
+"""
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+LEGENDARY = os.environ.get("ROK_LEGENDARY") or "/usr/bin/legendary"
+HOME = os.path.expanduser("~")
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "rok", "epic")
+LGD = os.path.join(CONF, "legendary")          # LEGENDARY_CONFIG_PATH
+INSTALLED = os.path.join(CONF, "installed.json")
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"))
+COVERS = os.path.join(DATA, "rok", "epic", "covers")
+MENU = os.path.join(DATA, "applications")
+GAMES = os.path.realpath(os.path.join(HOME, "Games", "Epic"))   # inside ~/Games: the rok-run sandbox shows it
+GAMES_PREFIX = os.path.join(DATA, "rok", "games")
+LOG = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "rok", "epic.log")
+
+CLIENT_ID = "34a02cf8f4414e29b15921876da36f9a"
+REDIRECT = "https://www.epicgames.com/id/api/redirect"
+LOGIN_URL = ("https://www.epicgames.com/id/login?redirectUrl=" +
+             urllib.parse.quote(f"{REDIRECT}?clientId={CLIENT_ID}&responseType=code", safe=""))
+UA = "ROK-OS-Epic/1.0"
+ANTICHEAT = "/usr/share/rok/compat/anticheat-blocked-epic.tsv"
+COVER_TYPES = ("DieselGameBox", "OfferImageWide", "DieselGameBoxWide", "Featured", "DieselGameBoxTall", "Thumbnail")
+
+
+# ------------------------------------------------------------------------------------- helpers
+def log(*parts):
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + " ".join(str(p) for p in parts) + "\n")
+
+
+def lgd_env():
+    env = dict(os.environ)
+    env["LEGENDARY_CONFIG_PATH"] = LGD
+    return env
+
+
+def legendary(*args, timeout=600):
+    os.makedirs(LGD, mode=0o700, exist_ok=True)
+    p = subprocess.run([LEGENDARY, *args], capture_output=True, text=True, env=lgd_env(), timeout=timeout)
+    if p.stderr:
+        log("legendary", args[0], p.stderr.strip()[-2000:])
+    for f in ("user.json",):
+        try:
+            os.chmod(os.path.join(LGD, f), 0o600)
+        except OSError:
+            pass
+    return p.returncode, p.stdout
+
+
+def parse_json(text):
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except ValueError:
+        for line in reversed(text.splitlines()):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+    return None
+
+
+def signed_in():
+    if not os.path.exists(os.path.join(LGD, "user.json")):
+        return False
+    try:
+        rc, out = legendary("status", "--json", timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    data = parse_json(out) or {}
+    return rc == 0 and data.get("account") not in (None, "", "<not logged in>")
+
+
+def cover_url(meta):
+    imgs = {i.get("type"): i.get("url") for i in (meta or {}).get("keyImages") or [] if i.get("url")}
+    for t in COVER_TYPES:
+        if imgs.get(t):
+            return imgs[t]
+    return ""
+
+
+def library():
+    """Games the user owns: [{id, title, image, windows, third_party}] sorted by title."""
+    rc, out = legendary("list", "--json", "--third-party", timeout=600)
+    data = parse_json(out)
+    if rc != 0 or not isinstance(data, list):
+        raise OSError("Epic did not send the library")
+    games = []
+    for g in data:
+        meta = g.get("metadata") or {}
+        attrs = meta.get("customAttributes") or {}
+        third = (attrs.get("ThirdPartyManagedApp") or {}).get("value") or ""
+        platforms = set((g.get("asset_infos") or {}).keys())
+        if meta.get("mainGameItem") or (meta.get("categories") and any(c.get("path") == "addons" for c in meta["categories"])):
+            continue   # DLC and add-ons are installed with their game
+        games.append({"id": g["app_name"], "title": g.get("app_title") or g["app_name"],
+                      "image": cover_url(meta), "windows": "Windows" in platforms or bool(third),
+                      "third_party": third})
+    games.sort(key=lambda x: x["title"].lower())
+    return games
+
+
+def anticheat_blocked():
+    """{app name: "game"|"online"} for titles whose anti-cheat refuses Linux."""
+    out = {}
+    try:
+        with open(ANTICHEAT, encoding="utf-8") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) >= 3 and not parts[0].startswith("#"):
+                    out[parts[0]] = parts[2]
+    except OSError:
+        pass
+    return out
+
+
+ANTICHEAT_TEXT = {"game": "Its anti-cheat does not allow Linux, so it will not start. Play it on Windows.",
+                  "online": "Its anti-cheat does not allow Linux: online modes will not connect."}
+
+
+def is_ea(third):
+    return third.lower() in ("origin", "the ea app", "ea app")
+
+
+def umu_id(app):
+    try:
+        req = urllib.request.Request(f"https://umu.openwinecomponents.org/umu_api.php?store=egs&codename={urllib.parse.quote(app)}",
+                                     headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        if isinstance(data, list) and data and data[0].get("umu_id"):
+            return data[0]["umu_id"]
+    except (OSError, ValueError):
+        pass
+    return "umu-default"
+
+
+def load_installed():
+    try:
+        with open(INSTALLED, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_installed(data):
+    os.makedirs(CONF, mode=0o700, exist_ok=True)
+    tmp = INSTALLED + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, INSTALLED)
+
+
+def human(n):
+    n = float(n or 0)
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("bytes", "KB") else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def desktop_dir():
+    try:
+        d = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        d = ""
+    return d if d and d != HOME else os.path.join(HOME, "Desktop")
+
+
+def game_env(rec_or_umu, store="egs"):
+    env = lgd_env()
+    env.update({"ROK_FORCE_GAME": "1", "ROK_KEEP_CWD": "1", "ROK_NO_IMPORT": "1",
+                "ROK_GAMEID": rec_or_umu or "umu-default", "ROK_STORE": store})
+    return env
+
+
+def ea_app_installed():
+    for pf in ("Program Files", "Program Files (x86)"):
+        d = os.path.join(GAMES_PREFIX, "drive_c", pf, "Electronic Arts", "EA Desktop")
+        if os.path.isdir(d):
+            return True
+    return False
+
+
+# --------------------------------------------------------------------------------- install steps
+class Cancelled(Exception):
+    pass
+
+
+def game_info(app):
+    rc, out = legendary("info", app, "--json", "--platform", "Windows", timeout=300)
+    info = parse_json(out)
+    if rc != 0 or not isinstance(info, dict):
+        raise RuntimeError("Epic did not send the game's details. Check the internet connection and try again.")
+    return info
+
+
+def download(app, progress, holder):
+    os.makedirs(GAMES, exist_ok=True)
+    cmd = [LEGENDARY, "-y", "install", app, "--base-path", GAMES, "--platform", "Windows",
+           "--with-dlcs", "--skip-sdl"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=lgd_env(), bufsize=1)
+    holder["proc"] = p
+    tail, total = [], holder.get("download_size") or 0
+    for line in p.stdout:
+        line = line.rstrip()
+        tail = (tail + [line])[-30:]
+        m = re.search(r"= Progress: ([\d.]+)%", line)
+        if m:
+            pct = float(m.group(1))
+            text = f"Downloading… {pct:.0f}%"
+            if total:
+                text += f" ({human(total * pct / 100)} of {human(total)})"
+            progress(pct / 100, text)
+    p.wait()
+    holder["proc"] = None
+    if holder.get("cancel"):
+        raise Cancelled()
+    log("install", app, "rc", p.returncode, "\n".join(tail))
+    if p.returncode != 0 or any("error" in t.lower() and "disk space" in t.lower() for t in tail):
+        if any("disk space" in t.lower() for t in tail):
+            raise RuntimeError("There is not enough free space on the disk for this game.")
+        raise RuntimeError("The download stopped. Click Install again to continue where it stopped.")
+
+
+def run_prereq(info, install_path, umu, progress):
+    """Windows parts the game lists (Visual C++, DirectX…), as the Epic launcher runs them on Windows."""
+    pre = (info.get("manifest") or {}).get("prerequisites") or {}
+    if not pre or not pre.get("path"):
+        return
+    progress(None, f"Installing {pre.get('name') or 'the Windows parts the game needs'}… "
+                   "(the first game also downloads Proton, about 2 GB)")
+    rel_dir, exe = os.path.split(pre["path"].replace("\\", "/"))
+    work = os.path.join(install_path, rel_dir)
+    full = os.path.join(work, exe)
+    if not os.path.isfile(full):
+        log("prereq missing", full)
+        return
+    env = game_env(umu)
+    env["ROK_RUN_RC"] = "1"
+    cmd = ["rok-run", full, *shlex.split(pre.get("args") or "")]
+    log("prereq", shlex.join(cmd))
+    subprocess.run(cmd, cwd=work, env=env, timeout=7200, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def make_icons(game, rec, on_desktop):
+    os.makedirs(MENU, exist_ok=True)
+    icon = rec.get("cover") or "input-gaming"
+    text = ("[Desktop Entry]\nType=Application\n"
+            f"Name={game['title']}\nComment=Epic Games game\n"
+            f"Exec=/usr/bin/rok-epic --play {shlex.quote(game['id'])}\nIcon={icon}\n"
+            "Categories=Game;\nStartupNotify=true\n")
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", game["id"])
+    menu = os.path.join(MENU, f"rok-epic-{safe}.desktop")
+    with open(menu, "w", encoding="utf-8") as f:
+        f.write(text)
+    rec["menu"] = menu
+    if on_desktop:
+        d = desktop_dir()
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, f"rok-epic-{safe}.desktop")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(path, 0o755)
+        rec["desktop"] = path
+
+
+def install_game(game, on_desktop, progress, holder):
+    app = game["id"]
+    umu = umu_id(app)
+    if is_ea(game.get("third_party", "")):
+        # Epic sells it, the EA app installs and starts it (inside the games folder, with Proton).
+        if not ea_app_installed():
+            progress(None, "Installing the EA app this game needs… (one time)")
+            subprocess.run(["/usr/libexec/rok/rok-install-apps", "ea"], timeout=7200)
+            if not ea_app_installed():
+                raise RuntimeError("The EA app could not be installed. Check the internet connection and try again.")
+        progress(None, "Opening the EA app: sign in with your EA account and install the game there.")
+        subprocess.Popen([LEGENDARY, "launch", app, "--origin", "--wine", "/usr/bin/rok-run"],
+                         env=game_env(umu, "ea"), start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        rec = {"title": game["title"], "type": "ea", "path": "", "umu_id": umu,
+               "cover": game.get("cover_path") or "", "installed": int(time.time())}
+    else:
+        progress(None, "Asking Epic for the game's files…")
+        info = game_info(app)
+        man = info.get("manifest") or {}
+        need, holder["download_size"] = man.get("disk_size") or 0, man.get("download_size") or 0
+        base = os.path.dirname(GAMES) if os.path.isdir(os.path.dirname(GAMES)) else HOME
+        free = shutil.disk_usage(base).free
+        if need and free < need:
+            raise RuntimeError(f"{game['title']} needs {human(need)} of free space; the disk has {human(free)}.")
+        download(app, progress, holder)
+        info = game_info(app)   # now with the install path
+        install_path = (info.get("install") or {}).get("install_path") or os.path.join(GAMES, app)
+        run_prereq(info, install_path, umu, progress)
+        rec = {"title": game["title"], "type": "epic", "path": install_path, "umu_id": umu,
+               "cover": game.get("cover_path") or "", "installed": int(time.time())}
+    make_icons(game, rec, on_desktop)
+    data = load_installed()
+    data[app] = rec
+    save_installed(data)
+    log("installed", app, rec["type"], rec["path"])
+    return rec
+
+
+def uninstall_game(app):
+    data = load_installed()
+    rec = data.pop(app, None)
+    if not rec:
+        return
+    if rec.get("type") == "epic":
+        legendary("-y", "uninstall", app, "--skip-uninstaller", timeout=1800)
+        path = os.path.realpath(rec.get("path") or "")
+        if path.startswith(GAMES + os.sep) and os.path.isdir(path):   # never outside ~/Games/Epic
+            shutil.rmtree(path, ignore_errors=True)
+    for key in ("menu", "desktop"):
+        if rec.get(key):
+            try:
+                os.remove(rec[key])
+            except OSError:
+                pass
+    save_installed(data)
+    log("uninstalled", app)
+
+
+def play(app):
+    rec = load_installed().get(app)
+    if not rec:
+        subprocess.run(["notify-send", "--app-name=Epic Games", "--icon=input-gaming", "Game not found",
+                        "This game is not installed any more. Open Epic Games from the Start menu to install it."])
+        return 1
+    subprocess.Popen(["notify-send", "--app-name=Epic Games", "--icon=input-gaming", f"Starting {rec['title']}…",
+                      "The first start of a game can take a minute."],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    log("play", app, rec.get("type"))
+    if rec.get("type") == "ea":
+        return subprocess.run([LEGENDARY, "launch", app, "--origin", "--wine", "/usr/bin/rok-run"],
+                              env=game_env(rec.get("umu_id"), "ea")).returncode
+    # legendary signs in to Epic (online play, DRM tokens) and returns the game's own command; ROK OS
+    # runs it through rok-run and waits, so the game keeps its Start entry, game mode and sandbox.
+    env = game_env(rec.get("umu_id"))
+    p = subprocess.run([LEGENDARY, "launch", app, "--wine", "/usr/bin/rok-run", "--json"],
+                       capture_output=True, text=True, env=env, timeout=300)
+    params = parse_json(p.stdout)
+    if p.returncode != 0 or not isinstance(params, dict):
+        log("launch failed", app, (p.stderr or "")[-1500:])
+        subprocess.run(["notify-send", "--app-name=Epic Games", "--icon=dialog-warning", f"{rec['title']} did not start",
+                        "Epic could not be reached to start the game. Check the internet connection and try again."])
+        return 1
+    if params.get("pre_launch_command"):
+        pre = subprocess.Popen(shlex.split(params["pre_launch_command"]), env=env)
+        if params.get("pre_launch_wait"):
+            pre.wait()
+    cmd = [*params.get("launch_command", []),
+           os.path.join(params["game_directory"], params["game_executable"]),
+           *params.get("game_parameters", []), *params.get("user_parameters", []), *params.get("egl_parameters", [])]
+    env.update(params.get("environment") or {})
+    return subprocess.run(cmd, cwd=params.get("working_directory") or params["game_directory"], env=env).returncode
+
+
+# ---------------------------------------------------------------------------------------- window
+def gui():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    gi.require_version("WebKit", "6.0")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk, WebKit
+
+    TITLEBAR_CSS = "/usr/share/rok/gtk/titlebar.css"
+    CSS = b"""
+    .rok-card { padding: 0; border-radius: 12px; }
+    .rok-cover { border-radius: 12px 12px 0 0; }
+    .rok-card-title { font-weight: 600; }
+    .rok-glow { background: linear-gradient(90deg, #7369bf, #3fc1e0); min-height: 2px; }
+    """
+
+    class Card(Gtk.Box):
+        def __init__(self, win, game):
+            super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=260)
+            self.win, self.game = win, game
+            self.add_css_class("card")
+            self.add_css_class("rok-card")
+            self.pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, height_request=146, width_request=260)
+            self.pic.add_css_class("rok-cover")
+            self.append(self.pic)
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=10, margin_end=10,
+                            margin_bottom=10)
+            title = Gtk.Label(label=game["title"], xalign=0, ellipsize=3, max_width_chars=26)
+            title.add_css_class("rok-card-title")
+            inner.append(title)
+            self.status = Gtk.Label(xalign=0, wrap=True, max_width_chars=30)
+            self.status.add_css_class("dim-label")
+            self.status.add_css_class("caption")
+            inner.append(self.status)
+            self.bar = Gtk.ProgressBar(visible=False)
+            inner.append(self.bar)
+            row = Gtk.Box(spacing=6)
+            self.button = Gtk.Button(hexpand=True)
+            self.button.connect("clicked", self.on_button)
+            row.append(self.button)
+            self.more = Gtk.MenuButton(icon_name="view-more-symbolic", visible=False, tooltip_text="More")
+            menu = Gio.Menu()
+            menu.append("Open game folder", f"win.folder::{game['id']}")
+            menu.append("Uninstall", f"win.uninstall::{game['id']}")
+            self.more.set_menu_model(menu)
+            row.append(self.more)
+            inner.append(row)
+            self.append(inner)
+            self.refresh()
+
+        def refresh(self):
+            gid = self.game["id"]
+            job = self.win.jobs.get(gid)
+            installed = gid in self.win.installed
+            self.bar.set_visible(bool(job))
+            self.more.set_visible(installed and not job)
+            self.button.remove_css_class("suggested-action")
+            self.button.set_sensitive(True)
+            if job:
+                self.button.set_label("Cancel")
+                self.status.set_text(job.get("text", "Waiting…"))
+                if job.get("fraction") is None:
+                    self.bar.pulse()
+                else:
+                    self.bar.set_fraction(job["fraction"])
+            elif installed:
+                self.button.set_label("Play")
+                self.button.add_css_class("suggested-action")
+                self.status.set_text("In the EA app" if self.win.installed[gid].get("type") == "ea" else "Installed")
+            elif not self.game["windows"]:
+                self.button.set_label("Not available")
+                self.button.set_sensitive(False)
+                self.status.set_text("No Windows version of this game")
+            else:
+                self.button.set_label("Install")
+                hint = "Installs through the EA app" if is_ea(self.game.get("third_party", "")) else ""
+                if self.game["id"] in self.win.blocked:
+                    hint = ANTICHEAT_TEXT[self.win.blocked[self.game["id"]]]
+                self.status.set_text(self.win.errors.get(gid, hint))
+
+        def on_button(self, _b):
+            gid = self.game["id"]
+            if gid in self.win.jobs:
+                self.win.cancel(gid)
+            elif gid in self.win.installed:
+                subprocess.Popen(["/usr/bin/rok-epic", "--play", gid], start_new_session=True)
+            else:
+                self.win.ask_install(self.game)
+
+    class Window(Adw.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Epic Games", default_width=1120, default_height=760)
+            self.app = app
+            self.games, self.cards, self.jobs, self.errors = [], {}, {}, {}
+            self.installed = load_installed()
+            self.blocked = anticheat_blocked()
+            self.queue = []
+            self._signing = False
+            self.connect("close-request", self.on_close)
+            for name, cb in (("uninstall", self.ask_uninstall), ("folder", self.open_folder)):
+                act = Gio.SimpleAction.new(name, GLib.VariantType.new("s"))
+                act.connect("activate", lambda _a, v, cb=cb: cb(v.get_string()))
+                self.add_action(act)
+            for name, cb in (("signout", self.sign_out), ("refresh", self.start)):
+                act = Gio.SimpleAction.new(name, None)
+                act.connect("activate", lambda *_a, cb=cb: cb())
+                self.add_action(act)
+
+            tv = Adw.ToolbarView()
+            header = Adw.HeaderBar()
+            self.search = Gtk.SearchEntry(placeholder_text="Search your games", width_chars=28, visible=False)
+            self.search.connect("search-changed", lambda *_: self.fill())
+            header.set_title_widget(self.search)
+            self.only_installed = Gtk.ToggleButton(label="Installed", visible=False,
+                                                   tooltip_text="Show only installed games")
+            self.only_installed.connect("toggled", lambda *_: self.fill())
+            header.pack_start(self.only_installed)
+            menu = Gio.Menu()
+            menu.append("Refresh library", "win.refresh")
+            menu.append("Sign out of Epic Games", "win.signout")
+            self.menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, visible=False)
+            header.pack_end(self.menu_btn)
+            tv.add_top_bar(header)
+            glow = Gtk.Box()
+            glow.add_css_class("rok-glow")
+            tv.add_top_bar(glow)
+            self.toasts = Adw.ToastOverlay()
+            self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+            self.toasts.set_child(self.stack)
+            tv.set_content(self.toasts)
+            self.set_content(tv)
+
+            self.busy_label = Gtk.Label(label="Opening your Epic Games library…")
+            busy = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, valign=Gtk.Align.CENTER)
+            busy.append(Gtk.Spinner(spinning=True, width_request=32, height_request=32))
+            busy.append(self.busy_label)
+            self.stack.add_named(busy, "busy")
+            self.web = WebKit.WebView(network_session=WebKit.NetworkSession.new_ephemeral(), vexpand=True)
+            self.web.connect("load-changed", self.on_load)
+            sign = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            note = Gtk.Label(label="Sign in with your Epic Games account to see your games. "
+                                   "ROK OS keeps only the sign-in key Epic gives back, on this PC.",
+                             wrap=True, margin_top=8, margin_bottom=8, margin_start=16, margin_end=16)
+            note.add_css_class("dim-label")
+            sign.append(note)
+            sign.append(self.web)
+            self.stack.add_named(sign, "signin")
+            self.flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                                    column_spacing=16, row_spacing=16, max_children_per_line=8,
+                                    margin_top=18, margin_bottom=18, margin_start=18, margin_end=18,
+                                    valign=Gtk.Align.START)
+            self.stack.add_named(Gtk.ScrolledWindow(child=self.flow, vexpand=True,
+                                                    hscrollbar_policy=Gtk.PolicyType.NEVER), "library")
+            self.empty = Adw.StatusPage(icon_name="input-gaming-symbolic", title="No games yet",
+                                        description="Games you get on the Epic Games Store appear here.")
+            self.stack.add_named(self.empty, "empty")
+            GLib.timeout_add(250, self.pulse)
+            self.start()
+
+        def start(self):
+            self.stack.set_visible_child_name("busy")
+            self.busy_label.set_text("Opening your Epic Games library…")
+
+            def work():
+                if not signed_in():
+                    GLib.idle_add(self.show_signin)
+                    return
+                try:
+                    games = library()
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+                    log("library failed", e)
+                    GLib.idle_add(self.offline)
+                    return
+                GLib.idle_add(self.show_library, games)
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_signin(self):
+            for w in (self.search, self.only_installed, self.menu_btn):
+                w.set_visible(False)
+            self.web.load_uri(LOGIN_URL)
+            self.stack.set_visible_child_name("signin")
+            return False
+
+        def offline(self):
+            self.installed = load_installed()
+            if self.installed:
+                games = [{"id": gid, "title": r["title"], "image": "", "windows": True, "third_party": "",
+                          "cover_path": r.get("cover")} for gid, r in self.installed.items()]
+                self.toasts.add_toast(Adw.Toast(title="Epic Games cannot be reached. Showing your installed games."))
+                self.show_library(games)
+            else:
+                self.empty.set_title("Epic Games cannot be reached")
+                self.empty.set_description("Check the internet connection, then use Refresh library.")
+                self.menu_btn.set_visible(True)
+                self.stack.set_visible_child_name("empty")
+            return False
+
+        def on_load(self, view, event):
+            if event != WebKit.LoadEvent.FINISHED:
+                return
+            uri = view.get_uri() or ""
+            u = urllib.parse.urlparse(uri)
+            log("sign-in page:", f"{u.scheme}://{u.netloc}{u.path}", "|", view.get_title() or "")
+            if uri.startswith(REDIRECT):
+                # Epic shows {"authorizationCode": "…"} on this page once signed in.
+                view.evaluate_javascript("document.body.innerText", -1, None, None, None, self.on_body)
+
+        def on_body(self, view, result):
+            try:
+                text = view.evaluate_javascript_finish(result).to_string()
+                code = (json.loads(text) or {}).get("authorizationCode")
+            except (GLib.Error, ValueError, AttributeError):
+                code = None
+            if code:
+                self.signed_in(code)
+            else:   # not signed in yet: Epic sends people back to its sign-in page
+                self.web.load_uri(LOGIN_URL)
+
+        def signed_in(self, code):
+            if self._signing:
+                return
+            self._signing = True
+            self.web.load_uri("about:blank")
+            self.stack.set_visible_child_name("busy")
+            self.busy_label.set_text("Signing in…")
+
+            def work():
+                rc, _out = legendary("auth", "--code", code, timeout=120)
+                GLib.idle_add(self.after_signin, rc == 0 and signed_in())
+            threading.Thread(target=work, daemon=True).start()
+
+        def after_signin(self, ok):
+            self._signing = False
+            if ok:
+                self.start()
+            else:
+                self.toasts.add_toast(Adw.Toast(title="Signing in did not work. Please try again."))
+                self.show_signin()
+            return False
+
+        def sign_out(self):
+            if self.jobs:
+                self.toasts.add_toast(Adw.Toast(title="Wait until the downloads finish, then sign out."))
+                return
+            legendary("auth", "--delete", timeout=60)
+            self.show_signin()
+
+        def show_library(self, games):
+            self.games = games
+            self.installed = load_installed()
+            for w in (self.search, self.only_installed, self.menu_btn):
+                w.set_visible(True)
+            self.fill()
+            for g in games:
+                self.load_cover(g)
+            return False
+
+        def fill(self):
+            while (child := self.flow.get_first_child()):
+                self.flow.remove(child)
+            q = self.search.get_text().strip().lower()
+            shown = [g for g in self.games if (not q or q in g["title"].lower()) and
+                     (not self.only_installed.get_active() or g["id"] in self.installed)]
+            shown.sort(key=lambda g: (g["id"] not in self.installed and g["id"] not in self.jobs, g["title"].lower()))
+            self.cards = {}
+            for g in shown:
+                card = Card(self, g)
+                if g.get("cover_path") and os.path.exists(g["cover_path"]):
+                    card.pic.set_filename(g["cover_path"])
+                self.cards[g["id"]] = card
+                self.flow.append(card)
+            if shown:
+                self.stack.set_visible_child_name("library")
+            else:
+                self.empty.set_title("No games found" if (q or self.only_installed.get_active()) else "No games yet")
+                self.stack.set_visible_child_name("empty")
+
+        def load_cover(self, g):
+            if not g.get("image"):
+                return
+            os.makedirs(COVERS, exist_ok=True)
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", g["id"])
+            path = os.path.join(COVERS, f"{safe}.jpg")
+            g["cover_path"] = path
+            if os.path.exists(path):
+                return
+
+            def work():
+                for url in (g["image"] + "?w=392&h=220&resize=1", g["image"]):
+                    try:
+                        req = urllib.request.Request(url, headers={"User-Agent": UA})
+                        with urllib.request.urlopen(req, timeout=30) as r:
+                            data = r.read()
+                        with open(path + ".tmp", "wb") as f:
+                            f.write(data)
+                        os.replace(path + ".tmp", path)
+                        GLib.idle_add(self.cover_ready, g["id"], path)
+                        return
+                    except OSError:
+                        continue
+            threading.Thread(target=work, daemon=True).start()
+
+        def cover_ready(self, gid, path):
+            card = self.cards.get(gid)
+            if card:
+                card.pic.set_filename(path)
+            return False
+
+        def pulse(self):
+            for gid, job in self.jobs.items():
+                card = self.cards.get(gid)
+                if card and job.get("fraction") is None:
+                    card.bar.pulse()
+            return True
+
+        def ask_install(self, game):
+            ea = is_ea(game.get("third_party", ""))
+            body = ("Epic sells this game for the EA app. ROK OS installs the EA app (one time) and opens it: "
+                    "sign in with your EA account there and install the game." if ea else
+                    "ROK OS downloads the game from Epic, adds the Windows parts it needs and puts it in Start. "
+                    "Games are stored in the Games folder of your Home.")
+            if game["id"] in self.blocked:
+                body = ("This is the game maker's choice; ROK OS cannot change it (bypassing anti-cheat gets "
+                        "accounts banned). " + ANTICHEAT_TEXT[self.blocked[game["id"]]] + " Install anyway?")
+            d = Adw.AlertDialog(heading=f"Install {game['title']}?", body=body)
+            desk = Gtk.CheckButton(label="Put an icon on the desktop", active=True)
+            d.set_extra_child(desk)
+            d.add_response("cancel", "Cancel")
+            d.add_response("install", "Install")
+            d.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+            d.set_default_response("install")
+            d.connect("response", lambda _d, r: r == "install" and self.enqueue(game, desk.get_active()))
+            d.present(self)
+
+        def enqueue(self, game, on_desktop):
+            self.errors.pop(game["id"], None)
+            self.jobs[game["id"]] = {"text": "Waiting for the other download…", "fraction": None,
+                                     "desktop": on_desktop, "game": game}
+            self.queue.append(game["id"])
+            if len(self.queue) == 1:
+                self.app.hold()
+                self.next_job()
+            self.update(game["id"])
+
+        def next_job(self):
+            if not self.queue:
+                self.app.release()
+                return
+            gid = self.queue[0]
+            job = self.jobs[gid]
+
+            def progress(fraction, text):
+                job["fraction"], job["text"] = fraction, text
+                GLib.idle_add(self.update, gid)
+
+            def work():
+                err = None
+                try:
+                    install_game(job["game"], job["desktop"], progress, job)
+                except Cancelled:
+                    err = "cancelled"
+                except Exception as e:
+                    log("install failed", gid, repr(e))
+                    err = str(e) or "The installation did not finish."
+                GLib.idle_add(self.job_done, gid, err)
+            threading.Thread(target=work, daemon=True).start()
+
+        def job_done(self, gid, err):
+            job = self.jobs.pop(gid, {})
+            if gid in self.queue:
+                self.queue.remove(gid)
+            self.installed = load_installed()
+            title = job.get("game", {}).get("title", "The game")
+            if err == "cancelled":
+                self.toasts.add_toast(Adw.Toast(title=f"{title}: download stopped. Install continues where it stopped."))
+            elif err:
+                self.errors[gid] = err
+                self.notify(f"{title} was not installed", err)
+            else:
+                self.notify(f"{title} is ready", "Play it from here, from Start or from the desktop.")
+            self.fill()
+            self.next_job()
+            return False
+
+        def cancel(self, gid):
+            job = self.jobs.get(gid)
+            if not job:
+                return
+            if gid != (self.queue[0] if self.queue else None):
+                self.queue.remove(gid)
+                self.jobs.pop(gid, None)
+                self.update(gid)
+                return
+            job["cancel"] = True
+            proc = job.get("proc")
+            if proc:
+                proc.terminate()
+            else:
+                self.toasts.add_toast(Adw.Toast(title="This step cannot be stopped; it ends in a moment."))
+
+        def update(self, gid):
+            card = self.cards.get(gid)
+            if card:
+                card.refresh()
+            return False
+
+        def notify(self, title, body):
+            n = Gio.Notification.new(title)
+            n.set_body(body)
+            self.app.send_notification(None, n)
+            self.toasts.add_toast(Adw.Toast(title=title))
+
+        def ask_uninstall(self, gid):
+            rec = self.installed.get(gid)
+            if not rec:
+                return
+            body = ("The game stays in the EA app; uninstall it there. ROK OS removes only its icons."
+                    if rec.get("type") == "ea" else
+                    "The game's files are removed. Saved games in your Windows folder are kept.")
+            d = Adw.AlertDialog(heading=f"Uninstall {rec['title']}?", body=body)
+            d.add_response("cancel", "Cancel")
+            d.add_response("uninstall", "Uninstall")
+            d.set_response_appearance("uninstall", Adw.ResponseAppearance.DESTRUCTIVE)
+            d.connect("response", lambda _d, r: r == "uninstall" and self.uninstall(gid))
+            d.present(self)
+
+        def uninstall(self, gid):
+            title = self.installed.get(gid, {}).get("title", "The game")
+
+            def work():
+                uninstall_game(gid)
+                GLib.idle_add(self.after_uninstall, title)
+            threading.Thread(target=work, daemon=True).start()
+
+        def after_uninstall(self, title):
+            self.installed = load_installed()
+            self.toasts.add_toast(Adw.Toast(title=f"{title} was uninstalled."))
+            self.fill()
+            return False
+
+        def open_folder(self, gid):
+            rec = self.installed.get(gid)
+            if rec and rec.get("path"):
+                Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(rec["path"], None), None)
+
+        def on_close(self, *_):
+            if self.jobs:
+                self.set_visible(False)
+                self.notify("Epic Games keeps downloading", "Open Epic Games from Start to see the progress.")
+                return True
+            return False
+
+    class App(Adw.Application):
+        def __init__(self):
+            super().__init__(application_id="org.rokos.Epic", flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+            self.connect("startup", self.on_startup)
+
+        def on_startup(self, *_):
+            display = Gdk.Display.get_default()
+            if display is not None:
+                css = Gtk.CssProvider()
+                css.load_from_data(CSS, -1)
+                Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+                if os.path.exists(TITLEBAR_CSS):
+                    t = Gtk.CssProvider()
+                    t.load_from_path(TITLEBAR_CSS)
+                    Gtk.StyleContext.add_provider_for_display(display, t, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
+
+        def do_activate(self):
+            win = self.props.active_window or next(iter(self.get_windows()), None) or Window(self)
+            win.set_visible(True)
+            win.present()
+
+    return App().run([sys.argv[0]])
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["--play"] and len(args) == 2:
+        return play(args[1])
+    if args[:1] == ["--list"]:
+        for gid, rec in load_installed().items():
+            print(f"{gid}\t{rec['title']}\t{rec.get('type')}\t{rec.get('path')}\t{rec.get('umu_id')}")
+        return 0
+    if args[:1] in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0
+    return gui()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

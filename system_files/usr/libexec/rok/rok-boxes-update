@@ -1,0 +1,22 @@
+#!/usr/bin/bash
+# rok-boxes-update — weekly update of the programs installed in the ROK app boxes (Distrobox containers
+# made by "Install a Program" / Welcome: rok-fedora, rok-ubuntu, rok-arch), e.g. Claude Desktop, which
+# gets its updates from Anthropic's apt repository. Low priority; skipped on battery. Boxes that were
+# never created cost nothing. Log: ~/.local/state/rok/boxes-update.log
+set -u
+LOG="${XDG_STATE_HOME:-${HOME}/.local/state}/rok/boxes-update.log"
+mkdir -p "$(dirname "${LOG}")"
+on_battery=$(busctl get-property org.freedesktop.UPower /org/freedesktop/UPower org.freedesktop.UPower OnBattery 2>/dev/null)
+[[ "${on_battery}" == "b true" ]] && exit 0
+declare -A CMD=(
+    [rok-fedora]="sudo dnf -y upgrade --refresh"
+    [rok-ubuntu]="sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get -y upgrade"
+    [rok-arch]="sudo pacman -Syu --noconfirm"
+)
+for box in rok-fedora rok-ubuntu rok-arch; do
+    podman container exists "${box}" 2>/dev/null || continue
+    echo "=== $(date -Is) ${box}" >> "${LOG}"
+    nice -n 19 ionice -c 3 distrobox enter "${box}" -- bash -lc "${CMD[${box}]}" >> "${LOG}" 2>&1 \
+        || echo "=== ${box}: update failed" >> "${LOG}"
+done
+tail -n 2000 "${LOG}" > "${LOG}.tmp" && mv -f "${LOG}.tmp" "${LOG}"

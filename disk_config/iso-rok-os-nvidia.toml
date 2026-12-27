@@ -1,0 +1,25 @@
+# ROK OS installer (Anaconda). English only: the language page is pre-set by kickstart.
+# After install the machine follows ghcr.io/rok-os/rok-os-nvidia:testing (switch to :latest at 1.0).
+
+[customizations.installer.kickstart]
+contents = """
+lang en_US.UTF-8
+%post
+bootc switch --mutate-in-place --enforce-container-sigpolicy --transport registry ghcr.io/rok-os/rok-os-nvidia:testing
+%end
+"""
+
+[customizations.installer.modules]
+enable = [
+  "org.fedoraproject.Anaconda.Modules.Storage",
+  "org.fedoraproject.Anaconda.Modules.Runtime",
+  "org.fedoraproject.Anaconda.Modules.Network",
+  "org.fedoraproject.Anaconda.Modules.Security",
+  "org.fedoraproject.Anaconda.Modules.Services",
+  "org.fedoraproject.Anaconda.Modules.Users",
+  "org.fedoraproject.Anaconda.Modules.Timezone"
+]
+
+disable = [
+  "org.fedoraproject.Anaconda.Modules.Subscription",
+]

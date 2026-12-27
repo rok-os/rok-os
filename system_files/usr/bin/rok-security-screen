@@ -1,0 +1,304 @@
+#!/usr/bin/python3 -I
+# rok-security-screen — the Ctrl+Alt+Del screen, as on Windows: Lock, Switch user, Sign out,
+# Change a password, Task Manager, power options. Full screen, dimmed, Esc cancels.
+# "Change a password" runs passwd through PAM, so it works for local accounts and for Active
+# Directory accounts (sssd changes the domain password and applies the domain's password rules).
+import os
+import pty
+import re
+import select
+import subprocess
+import sys
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, GLib, Gio, Gtk  # noqa: E402
+
+APP_ID = "org.rokos.SecurityScreen"
+
+CSS = """
+window.rok-sas { background-color: rgba(14, 13, 22, 0.86); }
+.rok-sas .sas-item { font-size: 17px; padding: 10px 22px; min-width: 260px; }
+.rok-sas .sas-user { font-size: 15px; opacity: 0.75; }
+.rok-sas .sas-title { font-size: 26px; font-weight: 600; }
+.rok-sas .sas-error { color: #ff8a8a; }
+.rok-sas .sas-ok { color: #8be0b0; }
+.rok-sas entry { min-width: 320px; }
+:root { --accent-bg-color: #7369bf; --accent-color: #968ae0; --window-fg-color: #ecebf5; }
+"""
+
+
+def run(*cmd):
+    """Start a command detached; never blocks the screen."""
+    try:
+        subprocess.Popen(list(cmd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def qdbus(*args):
+    for q in ("qdbus6", "qdbus"):
+        try:
+            if subprocess.run([q, *args], timeout=10, capture_output=True).returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
+
+
+def ads_search(ldap_filter, *attrs):
+    """Read attributes from Active Directory with the user's own Kerberos ticket (no password,
+    nothing stored). Returns {} for local accounts or when the domain cannot be reached."""
+    try:
+        p = subprocess.run(["net", "ads", "search", "--use-kerberos=required", ldap_filter, *attrs],
+                           capture_output=True, text=True, timeout=15, cwd="/")
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found = {}
+    for line in p.stdout.splitlines():
+        key, sep, value = line.partition(": ")
+        if sep and key in attrs and key not in found:
+            found[key] = value.strip()
+    return found
+
+
+def domain_reason(new):
+    """Why Active Directory refused a new password. AD answers every refusal with the same generic
+    text, so check the domain's own rules (Default Domain Policy) against what the user typed."""
+    import getpass
+    user = getpass.getuser()
+    pol = ads_search("(objectClass=domainDNS)", "minPwdLength", "pwdProperties", "minPwdAge", "pwdHistoryLength")
+    if not pol:
+        return None
+    try:
+        min_len = int(pol.get("minPwdLength", "0"))
+        complex_ = int(pol.get("pwdProperties", "0")) & 1
+        min_age = abs(int(pol.get("minPwdAge", "0"))) / 1e7  # seconds
+        history = int(pol.get("pwdHistoryLength", "0"))
+    except ValueError:
+        return None
+    if min_age:
+        last = ads_search(f"(sAMAccountName={user})", "pwdLastSet").get("pwdLastSet", "0")
+        try:
+            last_unix = int(last) / 1e7 - 11644473600  # Windows FILETIME → Unix time
+        except ValueError:
+            last_unix = 0
+        if last_unix > 0 and time.time() < last_unix + min_age:
+            when = time.strftime("%A %H:%M", time.localtime(last_unix + min_age))
+            return f"You changed your password recently. Your organization allows the next change after {when}."
+    if len(new) < min_len:
+        return f"The new password is too short. It must have at least {min_len} characters."
+    if complex_:
+        kinds = sum([any(c.isupper() for c in new), any(c.islower() for c in new),
+                     any(c.isdigit() for c in new), any(not c.isalnum() for c in new)])
+        if kinds < 3:
+            return ("The new password is too simple. Use at least three of these: capital letters, "
+                    "small letters, numbers, symbols (like ! or #).")
+        if len(user) >= 3 and user.lower() in new.lower():
+            return "The new password must not contain your user name."
+    if history:
+        return f"The new password cannot be one of your last {history} passwords. Choose a new one."
+    return None
+
+
+def change_password(old, new):
+    """Run passwd for the current user in a pseudo-terminal. Returns (ok, message)."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp("passwd", ["passwd"])
+    out, answered, deadline = "", 0, time.time() + 60
+    try:
+        while time.time() < deadline:
+            r, _, _ = select.select([fd], [], [], 1)
+            if not r:
+                continue
+            try:
+                chunk = os.read(fd, 1024).decode(errors="replace")
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+            tail = out.lower()[-120:]
+            if tail.rstrip().endswith(":"):
+                # First prompt asks for the current password, later ones for the new one (twice).
+                if answered == 0 and ("current" in tail or "old" in tail or "(current)" in tail):
+                    os.write(fd, (old + "\n").encode()); answered = 1
+                elif "new" in tail or "retype" in tail or "re-enter" in tail or "reenter" in tail:
+                    os.write(fd, (new + "\n").encode()); answered += 1
+                elif answered == 0 and "password" in tail:
+                    os.write(fd, (old + "\n").encode()); answered = 1
+    finally:
+        _, status = os.waitpid(pid, 0)
+        os.close(fd)
+    ok = os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    lines = [l.strip() for l in re.sub(r"\r", "", out).splitlines() if l.strip()]
+    msgs = [l for l in lines if not l.lower().rstrip().endswith(":") and "changing password" not in l.lower()
+            and l not in (old, new)]
+    if ok:
+        return ok, "Your password was changed."
+    # Show the reason, not passwd's last line ("passwd: password unchanged").
+    for l in msgs:
+        low = l.lower()
+        if "bad password" in low:
+            return ok, "The new password is not strong enough: " + l.split(":", 1)[-1].strip()
+        if "server message:" in low:
+            # Active Directory sends one generic text for every refusal (too short, too simple,
+            # used before, changed too recently): find the reason in the domain's rules.
+            reason = domain_reason(new)
+            if reason:
+                return ok, "The password was not changed. " + reason
+            return ok, ("The password was not changed. Your organization's password rules did not allow it.\n"
+                        "Use at least 8 characters with capital letters, small letters and a number, "
+                        "do not reuse an old password, and if you changed it today, try again tomorrow.")
+        if "do not match" in low:
+            return ok, "The new passwords do not match."
+    if any("authentication failure" in l.lower() or "authentication token manipulation" in l.lower() for l in msgs):
+        return ok, "The password was not changed. Check the current password and try a longer new one."
+    return ok, (msgs[-1] if msgs else "The password was not changed.")
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Security options")
+        self.add_css_class("rok-sas")
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.set_content(self.stack)
+        self.stack.add_named(self.build_menu(), "menu")
+        self.stack.add_named(self.build_password(), "password")
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+        self.fullscreen()
+
+    def on_key(self, _c, keyval, _code, _state):
+        if keyval == Gdk.KEY_Escape:
+            if self.stack.get_visible_child_name() == "password":
+                self.stack.set_visible_child_name("menu")
+            else:
+                self.close()
+            return True
+        return False
+
+    def item(self, label, cb, box):
+        b = Gtk.Button(label=label, halign=Gtk.Align.CENTER)
+        b.add_css_class("flat"); b.add_css_class("sas-item")
+        b.connect("clicked", cb)
+        box.append(b)
+        return b
+
+    def build_menu(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER,
+                      halign=Gtk.Align.CENTER, vexpand=True)
+        user = Gtk.Label(label=os.environ.get("USER", ""), css_classes=["sas-user"])
+        box.append(user)
+        self.item("Lock", lambda *_: self.act(run, "loginctl", "lock-session"), box)
+        self.item("Switch user", lambda *_: self.act(qdbus, "org.kde.ksmserver", "/KSMServer",
+                                                     "org.kde.KSMServerInterface.openSwitchUserDialog"), box)
+        self.item("Sign out", lambda *_: self.act(qdbus, "org.kde.Shutdown", "/Shutdown", "logout"), box)
+        self.item("Change a password", lambda *_: self.show_password(), box)
+        self.item("Task Manager", lambda *_: self.act(run, "plasma-systemmonitor"), box)
+        outer.append(box)
+        bottom = Gtk.Box(spacing=12, margin_bottom=28, margin_start=28, margin_end=28)
+        cancel = Gtk.Button(label="Cancel", css_classes=["pill"])
+        cancel.connect("clicked", lambda *_: self.close())
+        bottom.append(Gtk.Box(hexpand=True))
+        bottom.append(cancel)
+        power = Gtk.MenuButton(icon_name="system-shutdown-symbolic", tooltip_text="Power",
+                               css_classes=["circular"], direction=Gtk.ArrowType.UP)
+        menu = Gio.Menu()
+        menu.append("Sleep", "app.sleep"); menu.append("Restart", "app.restart"); menu.append("Shut down", "app.shutdown")
+        power.set_menu_model(menu)
+        bottom.append(power)
+        outer.append(bottom)
+        return outer
+
+    def act(self, fn, *args):
+        # Hide first (the lock screen / logout dialog must not open behind us), then act, then quit.
+        self.set_visible(False)
+        GLib.timeout_add(150, lambda: (fn(*args), self.close(), False)[2])
+
+    def show_password(self):
+        for e in (self.old, self.new1, self.new2):
+            e.set_text("")
+        self.msg.set_text(""); self.msg.set_css_classes([])
+        self.stack.set_visible_child_name("password")
+        self.old.grab_focus()
+
+    def build_password(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+        box.append(Gtk.Label(label="Change a password", css_classes=["sas-title"]))
+        box.append(Gtk.Label(label=os.environ.get("USER", ""), css_classes=["sas-user"]))
+        self.old = Gtk.PasswordEntry(placeholder_text="Old password", show_peek_icon=True)
+        self.new1 = Gtk.PasswordEntry(placeholder_text="New password", show_peek_icon=True)
+        self.new2 = Gtk.PasswordEntry(placeholder_text="Confirm password", show_peek_icon=True)
+        for e in (self.old, self.new1, self.new2):
+            box.append(e)
+        self.new2.connect("activate", self.on_change)
+        self.msg = Gtk.Label(wrap=True, max_width_chars=48, justify=Gtk.Justification.CENTER)
+        box.append(self.msg)
+        row = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
+        back = Gtk.Button(label="Cancel", css_classes=["pill"])
+        back.connect("clicked", lambda *_: self.stack.set_visible_child_name("menu"))
+        self.ok = Gtk.Button(label="Change", css_classes=["pill", "suggested-action"])
+        self.ok.connect("clicked", self.on_change)
+        row.append(back); row.append(self.ok)
+        box.append(row)
+        return box
+
+    def on_change(self, *_):
+        old, n1, n2 = self.old.get_text(), self.new1.get_text(), self.new2.get_text()
+        if not old or not n1:
+            return self.say("Type your old password and the new one.", False)
+        if n1 != n2:
+            return self.say("The new passwords do not match.", False)
+        self.ok.set_sensitive(False)
+        self.say("Changing the password…", None)
+
+        def worker():
+            ok, text = change_password(old, n1)
+            GLib.idle_add(self.done, ok, text)
+        import threading
+        threading.Thread(target=worker, daemon=True).start()
+
+    def done(self, ok, text):
+        self.ok.set_sensitive(True)
+        self.say("Your password was changed." if ok else text, ok)
+        if ok:
+            GLib.timeout_add_seconds(2, lambda: (self.close(), False)[1])
+        return False
+
+    def say(self, text, ok):
+        self.msg.set_text(text)
+        self.msg.set_css_classes(["sas-ok"] if ok else (["sas-error"] if ok is False else []))
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        for name, cmd in (("sleep", ["systemctl", "suspend"]),
+                          ("restart", ["qdbus6", "org.kde.Shutdown", "/Shutdown", "logoutAndReboot"]),
+                          ("shutdown", ["qdbus6", "org.kde.Shutdown", "/Shutdown", "logoutAndShutdown"])):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _p, c=cmd: (self.quit(), run(*c)))
+            self.add_action(a)
+
+    def do_activate(self):
+        win = self.props.active_window or Window(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

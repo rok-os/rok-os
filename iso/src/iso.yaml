@@ -1,0 +1,15 @@
+label: "ROK-OS"
+grub2:
+  default: 0
+  timeout: 5
+  entries:
+    # rok.install: the live session opens the installer by itself (rok-live-welcome).
+    - name: "Install ROK OS"
+      linux: "/images/pxeboot/vmlinuz quiet rhgb root=live:CDLABEL=ROK-OS enforcing=0 rd.live.image rok.install"
+      initrd: "/images/pxeboot/initrd.img"
+    - name: "Try ROK OS (nothing on this PC is changed)"
+      linux: "/images/pxeboot/vmlinuz quiet rhgb root=live:CDLABEL=ROK-OS enforcing=0 rd.live.image"
+      initrd: "/images/pxeboot/initrd.img"
+    - name: "Install ROK OS (safe graphics)"
+      linux: "/images/pxeboot/vmlinuz quiet rhgb root=live:CDLABEL=ROK-OS enforcing=0 rd.live.image nomodeset rok.install"
+      initrd: "/images/pxeboot/initrd.img"

@@ -1,0 +1,102 @@
+#!/usr/bin/python3 -I
+"""rok-launcher-games-watch <games prefix> <launcher pid> — game mode for games started from a launcher.
+
+Ubisoft Connect, the EA app, Battle.net and GOG Galaxy stay open for hours, often in the tray, so
+holding the Performance profile while the launcher runs would mean Performance all the time. rok-run
+starts this helper next to a launcher instead: every 5 s it looks for Windows programs running in that
+games folder (WINEPREFIX) that are neither a launcher nor a Wine/Windows helper. Once one has run for
+10 s it is a game: rok-game-boost holds Performance until it exits. Ends with the launcher.
+Costs one /proc scan every 5 s while a launcher is open, nothing otherwise.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+
+BOOST = "/usr/libexec/rok/rok-game-boost"
+# Launchers, their updaters/web views, and Wine/Proton's own Windows processes: never a game.
+NOT_GAMES = re.compile(
+    r"(^|[\\/])("
+    r"ubisoftconnect|upc|uplaywebcore|uplayservice|uplaycrashreporter|ubisoftgamelauncher|ubisoftextension"
+    r"|eadesktop|ealauncher|eabackgroundservice|ealocalhostsvc|eacefsubprocess|eaconnect_microsoft|igoproxy.*|link2ea"
+    r"|battle\.net( launcher| helper)?|agent|blizzarderror|blizzardbrowser"
+    r"|galaxyclient( helper)?|galaxycommunication|galaxyupdater|gog galaxy notifications renderer"
+    r"|epicgameslauncher|epicwebhelper|easyanticheat_eos_setup|rockstarservice|launcher|socialclubhelper"
+    r"|qtwebengineprocess|msedgewebview2|cefsharp\.browsersubprocess|crashpad_handler|crashreporter|unitycrashhandler(32|64)?"
+    r"|services|winedevice|plugplay|explorer|rpcss|svchost|conhost|start|tabtip|rundll32|wineboot|winemenubuilder"
+    r"|umu|steam|steamwebhelper|msiexec|regsvr32|dxsetup|vc_redist\.x(64|86)|vcredist_x(64|86)|setup|unins\d+"
+    r")\.exe$", re.I)
+EXE = re.compile(r"^[A-Za-z]:\\.*\.exe$|^/.*\.exe$", re.I)
+# Windows' own programs (lsass, services, svchost… in C:\windows) are never games. Games from Ubisoft
+# install inside the launcher's folder by default, so launchers are told apart by name, not folder.
+SYSTEM = re.compile(r"^[A-Za-z]:\\windows\\", re.I)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def windows_programs(prefix, uid):
+    """{pid: exe path} of this user's Windows programs running in the given Windows folder."""
+    out = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{d}").st_uid != uid:
+                continue
+            with open(f"/proc/{d}/cmdline", "rb") as f:
+                argv0 = f.read().split(b"\0")[0].decode("utf-8", "replace")
+            if not EXE.match(argv0) or SYSTEM.match(argv0) or NOT_GAMES.search(argv0):
+                continue
+            with open(f"/proc/{d}/environ", "rb") as f:
+                env = f.read().split(b"\0")
+            wp = next((e[11:].decode("utf-8", "replace") for e in env if e.startswith(b"WINEPREFIX=")), "")
+            if wp.rstrip("/").startswith(prefix):
+                out[int(d)] = argv0
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def main():
+    if len(sys.argv) != 3 or not sys.argv[2].isdigit():
+        print("usage: rok-launcher-games-watch <games prefix> <launcher pid>", file=sys.stderr)
+        return 2
+    prefix = os.path.realpath(sys.argv[1]).rstrip("/")
+    launcher = int(sys.argv[2])
+    uid = os.getuid()
+    seen, boosted = {}, {}
+    while alive(launcher):
+        now = time.time()
+        progs = windows_programs(prefix, uid)
+        for pid in list(seen):
+            if pid not in progs:
+                seen.pop(pid)
+        for pid in progs:
+            seen.setdefault(pid, now)
+        for pid in list(boosted):
+            if boosted[pid].poll() is not None:
+                boosted.pop(pid)
+        # one boost at a time is enough: the profile is per machine
+        if not boosted:
+            for pid, since in seen.items():
+                if now - since >= 10:
+                    boosted[pid] = subprocess.Popen([BOOST, str(pid)], stdout=subprocess.DEVNULL,
+                                                    stderr=subprocess.DEVNULL, start_new_session=True)
+                    break
+        time.sleep(5)
+    for p in boosted.values():
+        p.terminate()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

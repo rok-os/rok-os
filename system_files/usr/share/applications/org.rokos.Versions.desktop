@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Previous Versions
+Comment=Restore older versions of your files from the automatic restore points
+Exec=rok-versions %f
+Icon=document-open-recent
+Categories=System;Utility;
+NoDisplay=true
+StartupNotify=true

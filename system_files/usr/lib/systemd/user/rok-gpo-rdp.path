@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch the Remote Desktop policy (ROK OS)
+
+[Path]
+# The folder: the flag file is created and removed (PathChanged on a missing file sees neither).
+PathChanged=/var/lib/rok/gpo
+
+[Install]
+WantedBy=default.target

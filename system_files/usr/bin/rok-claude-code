@@ -1,0 +1,22 @@
+#!/usr/bin/bash
+# rok-claude-code — Start-menu "Claude Code": opens it in the terminal (Konsole, ROK profile: Shift+Enter
+# = new line, image paste through wl-clipboard). The first time, it offers Anthropic's official
+# installer (https://claude.ai/install.sh: installs for this user only in ~/.local/bin and keeps itself
+# up to date). Nothing is downloaded without the user's yes. Optional folder argument = project folder.
+set -u
+export PATH="${HOME}/.local/bin:${PATH}"
+cd "${1:-${HOME}}" 2>/dev/null || cd "${HOME}"
+if ! command -v claude >/dev/null 2>&1; then
+    printf '\n  Claude Code is not installed yet.\n\n'
+    printf '  It is downloaded from Anthropic (claude.ai) and installed only for you, in ~/.local/bin.\n'
+    printf '  It updates itself. You sign in with your Claude account after the installation.\n\n'
+    read -rp '  Install Claude Code now? [Y/n] ' ans
+    case "${ans,,}" in n|no) exit 0 ;; esac
+    if ! curl -fsSL https://claude.ai/install.sh | bash; then
+        printf '\n  The installation did not finish. Check the internet connection and try again.\n'
+        read -rp '  Press Enter to close. ' _
+        exit 1
+    fi
+    hash -r
+fi
+exec claude

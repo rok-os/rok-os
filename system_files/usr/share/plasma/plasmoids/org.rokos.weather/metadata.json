@@ -1,0 +1,14 @@
+{
+    "KPlugin": {
+        "Id": "org.rokos.weather",
+        "Name": "Weather",
+        "Description": "Temperature next to the clock and a 5-day forecast (BBC Weather)",
+        "Icon": "weather-few-clouds",
+        "Category": "Date and Time",
+        "Authors": [{ "Name": "ROK IT Enterprise SRL" }],
+        "License": "GPL-3.0-or-later",
+        "Version": "1.0"
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

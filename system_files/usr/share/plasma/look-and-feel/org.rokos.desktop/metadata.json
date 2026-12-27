@@ -1,0 +1,14 @@
+{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": {
+        "Authors": [{ "Name": "ROK IT Enterprise SRL" }],
+        "Category": "",
+        "Description": "ROK OS: Breeze with the ROK palette, Inter, and the ROK wallpaper",
+        "Id": "org.rokos.desktop",
+        "License": "GPL-3.0-or-later",
+        "Name": "ROK",
+        "Version": "1.0",
+        "Website": "https://rokit.ro"
+    },
+    "X-Plasma-APIVersion": "2"
+}

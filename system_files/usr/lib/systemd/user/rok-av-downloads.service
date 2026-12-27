@@ -1,0 +1,7 @@
+[Unit]
+Description=Check new downloads for viruses
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-av-scan --downloads
+Nice=10

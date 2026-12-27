@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# rok-update-restart — finish an installed update with a restart at night, as Windows does outside
+# active hours (rok-update-restart.timer, 05:00, after the 04:00 update check). Restarts only when:
+#   - an update is installed and waits for a restart (staged deployment),
+#   - it was not switched off (Updates > "Restart at night to finish updates"),
+#   - nobody is using the PC: every signed-in session is locked or idle, no remote session,
+#   - the PC is on mains power, and no app blocks restarts (downloads, burning, games ...),
+#   - the disk does not need its password at start (encrypted without the security chip unlock:
+#     the PC would wait at the password screen all morning).
+# Otherwise it waits for the next night; the "Restart now" message stays as before.
+# Test: ROK_UPDATE_RESTART_DRYRUN=1 checks everything but does not restart; ROK_UPDATE_RESTART_SKIP_SESSION=<id>
+# ignores one session (the test's own SSH login); ROK_UPDATE_RESTART_STAGED=<file> stands for a waiting update.
+set -uo pipefail
+say() { echo "rok-update-restart: $*"; }
+
+[[ -e /etc/rok/update-autorestart-off ]] && { say "switched off"; exit 0; }
+[[ -e "${ROK_UPDATE_RESTART_STAGED:-/run/ostree/staged-deployment}" ]] || { say "no update waiting"; exit 0; }
+
+# Mains power (desktops have no battery; laptops must be plugged in).
+for ps in /sys/class/power_supply/*; do
+    [[ -r "${ps}/type" && "$(cat "${ps}/type")" == Mains ]] || continue
+    [[ "$(cat "${ps}/online" 2>/dev/null)" == 1 ]] || { say "on battery"; exit 0; }
+done
+
+# Encrypted disk that needs its password at start: never restart by itself.
+src=$(findmnt -nvo SOURCE /sysroot 2>/dev/null || findmnt -nvo SOURCE /)
+luks=$(lsblk -nrpso NAME,FSTYPE "${src}" 2>/dev/null | awk '$2 == "crypto_LUKS" {print $1; exit}')
+if [[ -n "${luks}" ]] && ! cryptsetup luksDump --dump-json-metadata "${luks}" 2>/dev/null \
+        | tr -d ' \n' | grep -q '"type":"systemd-tpm2"'; then
+    say "the disk needs its password at start"; exit 0
+fi
+
+# Somebody using the PC: an active, unlocked, not idle session, or any remote session.
+while read -r sid _; do
+    [[ -n "${sid}" && "${sid}" != "${ROK_UPDATE_RESTART_SKIP_SESSION:-}" ]] || continue
+    cls="" rem="" st="" idle="" lock=""
+    while IFS='=' read -r k v; do
+        case "${k}" in
+            Class) cls=${v} ;; Remote) rem=${v} ;; State) st=${v} ;;
+            IdleHint) idle=${v} ;; LockedHint) lock=${v} ;;
+        esac
+    done < <(loginctl show-session "${sid}" -p Class -p Remote -p State -p IdleHint -p LockedHint 2>/dev/null)
+    [[ "${cls}" == user ]] || continue
+    if [[ "${rem}" == yes ]]; then say "remote session ${sid} open"; exit 0; fi
+    if [[ "${st}" == active && "${idle}" != yes && "${lock}" != yes ]]; then
+        say "session ${sid} in use"; exit 0
+    fi
+done < <(loginctl list-sessions --no-legend 2>/dev/null)
+
+say "restarting to finish the update"
+[[ -n "${ROK_UPDATE_RESTART_DRYRUN:-}" ]] || logger -t rok-update-restart "restarting at night to finish the installed update"
+# Apps that block restarts (systemd inhibitors, "block" mode) are respected.
+[[ -n "${ROK_UPDATE_RESTART_DRYRUN:-}" ]] && { say "(dry run: no restart)"; exit 0; }
+exec systemctl reboot --check-inhibitors=yes

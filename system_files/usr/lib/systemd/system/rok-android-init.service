@@ -1,0 +1,15 @@
+[Unit]
+Description=Prepare Android apps (Waydroid) from the built-in images
+Documentation=file:///usr/bin/rok-apk
+ConditionPathExists=!/var/lib/waydroid/waydroid.cfg
+ConditionPathExists=/usr/share/waydroid-extra/images/system.img
+After=local-fs.target network.target
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-android-setup --init-only
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

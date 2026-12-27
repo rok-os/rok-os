@@ -1,0 +1,828 @@
+#!/usr/bin/python3 -I
+# rok-security — "Device Security" (like Windows' page of the same name):
+#  - Secure Boot: state, and enrolling the ROK OS (Universal Blue) key that signs the kernel, with the
+#    exact steps of the blue MOK screen at the next start;
+#  - updates (Universal Blue's uupd: daily, applied at the next restart): state, pause, update now;
+#  - app permissions: opens KDE's Application Permissions page (flatpak-kcm);
+#  - virus protection (ClamAV): Off / On demand / Always on, virus database date, quarantine;
+#  - disk encryption: unlock the encrypted system disk automatically with the PC's security chip
+#    (TPM 2.0), optional PIN, and a recovery key. The disk itself is encrypted when ROK OS is installed
+#    (installer option); this app manages how it is unlocked.
+# All disk work is done by /usr/libexec/rok/rok-security-helper as root through pkexec (polkit action
+# org.rokos.security; "status" needs no password, see rules.d/50-rok-security-helper.rules).
+# Secrets go to the helper on stdin, never on the command line.
+import os
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gdk, Gio, Gtk  # noqa: E402
+
+# "rok-security --updates": only the updates, as its own "Updates" window (like Windows Update).
+# "rok-security --domain": "Work or school", join the company domain (like Windows' Access work or school).
+UPDATES_ONLY = "--updates" in sys.argv
+DOMAIN_ONLY = "--domain" in sys.argv
+APP_ID = ("org.rokos.Updates" if UPDATES_ONLY else "org.rokos.Domain" if DOMAIN_ONLY
+          else "org.rokos.Security")
+HELPER = "/usr/libexec/rok/rok-security-helper"
+
+CSS = """
+.rok-key { font-family: "Fira Code", monospace; font-size: 15pt; letter-spacing: 0.04em; }
+"""
+CSS_DARK = """
+:root { --accent-bg-color: #7369bf; --accent-color: #968ae0; --window-bg-color: #1c1b24;
+        --view-bg-color: #16151d; --headerbar-bg-color: #22212b; --card-bg-color: #22212b;
+        --dialog-bg-color: #22212b; --window-fg-color: #ecebf5; --view-fg-color: #ecebf5; }
+"""
+CSS_LIGHT = """
+:root { --accent-bg-color: #776abb; --accent-color: #776abb; --window-bg-color: #e6e4ef;
+        --view-bg-color: #ffffff; --headerbar-bg-color: #d9d6e7; --card-bg-color: #ffffff;
+        --dialog-bg-color: #ffffff; --window-fg-color: #1d1b29; --view-fg-color: #1d1b29; }
+"""
+
+TITLEBAR_CSS = "/usr/share/rok/gtk/titlebar.css"
+
+
+def rok_titlebar(*_):
+    """Square ROK caption buttons, shared by all ROK apps (/usr/share/rok/gtk/titlebar.css)."""
+    display = Gdk.Display.get_default()
+    if display is None or not os.path.exists(TITLEBAR_CSS):
+        return
+    css = Gtk.CssProvider()
+    css.load_from_path(TITLEBAR_CSS)
+    Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
+
+
+def current_scheme():
+    try:
+        out = subprocess.run(["kreadconfig6", "--file", "kdeglobals", "--group", "General",
+                              "--key", "ColorScheme"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    return "light" if "Light" in out else "dark"
+
+
+def helper(cmd, stdin="", args=()):
+    """(returncode, stdout, stderr) of the root helper through pkexec."""
+    try:
+        r = subprocess.run(["pkexec", HELPER, cmd, *args], input=stdin, capture_output=True, text=True,
+                           timeout=600)
+        return r.returncode, r.stdout, r.stderr.strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "", str(e)
+
+
+def status():
+    # Screenshots in tests: ROK_SECURITY_STATUS="encrypted=yes,tpm=yes,..." shows that state
+    # (display only; every action still goes to the real helper).
+    fake = os.environ.get("ROK_SECURITY_STATUS")
+    if fake:
+        return dict(kv.split("=", 1) for kv in fake.split(",") if "=" in kv)
+    rc, out, _ = helper("status")
+    if rc != 0:
+        return {}
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Updates" if UPDATES_ONLY else "Work or school" if DOMAIN_ONLY
+                         else "Device Security",
+                         default_width=700, default_height=560 if UPDATES_ONLY else 720)
+        css = Gtk.CssProvider()
+        light = current_scheme() == "light"
+        css.load_from_string(CSS + (CSS_LIGHT if light else CSS_DARK))
+        Gtk.StyleContext.add_provider_for_display(self.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.FORCE_LIGHT if light else Adw.ColorScheme.FORCE_DARK)
+        self.toasts = Adw.ToastOverlay()
+        view = Adw.ToolbarView(content=self.toasts)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_content(view)
+        self.refresh()
+        if os.environ.get("ROK_SECURITY_STEPS"):  # screenshots in tests: open the MOK steps dialog
+            GLib.timeout_add(1500, lambda: self.show_mok_steps() or False)
+
+    # ---------- pages ----------
+    def refresh(self):
+        self.toasts.set_child(Adw.Spinner())
+        if DOMAIN_ONLY:
+            self.run_bg(lambda: helper("domain", args=("status",)), self.show_domain)
+            return
+        self.run_bg(status, self.show)
+
+    def show(self, st):
+        if not st:
+            self.toasts.set_child(Adw.StatusPage(
+                icon_name="dialog-error-symbolic", title="Could not check this PC",
+                description="ROK OS could not read the security settings. Close this window and try again."))
+            return
+
+        page = Adw.PreferencesPage()
+        if UPDATES_ONLY:
+            page.add(self.updates_hero(st))
+            page.add(self.updates_group(st, hero=True))
+            self.toasts.set_child(page)
+            # While downloading, look again every 10 s so "Restart now" appears by itself.
+            if st.get("updates_running") == "yes" and not getattr(self, "_polling", False):
+                self._polling = True
+                GLib.timeout_add_seconds(10, self.poll_updates)
+            return
+        page.add(self.updates_group(st))
+        page.add(self.antivirus_group(st))
+        page.add(self.permissions_group())
+        page.add(self.secure_boot_group(st))
+        if st.get("encrypted") != "yes":
+            enc = Adw.PreferencesGroup(title="Disk encryption")
+            row = Adw.ActionRow(
+                title="Your disk is not encrypted",
+                subtitle="Encryption protects your files if the PC or its disk is stolen. It is chosen when "
+                         "ROK OS is installed (“Encrypt my data”), so turning it on now means installing "
+                         "again, with a backup of your files first.")
+            row.add_prefix(Gtk.Image(icon_name="drive-harddisk-symbolic"))
+            enc.add(row)
+            page.add(enc)
+            self.toasts.set_child(page)
+            return
+
+        intro = Adw.PreferencesGroup(
+            title="Your disk is encrypted",
+            description="Nobody can read your files without unlocking the disk, even if they take it out "
+                        "of this PC.")
+        page.add(intro)
+
+        # Automatic unlock
+        auto = Adw.PreferencesGroup(title="Unlock when the PC starts")
+        tpm_on = st.get("tpm_unlock") == "yes"
+        if st.get("tpm") != "yes":
+            row = Adw.ActionRow(
+                title="Type the disk password at every start",
+                subtitle="This PC has no TPM 2.0 security chip, or it is turned off in the firmware "
+                         "settings (look for “TPM”, “fTPM” or “PTT”).")
+            row.add_prefix(Gtk.Image(icon_name="dialog-password-symbolic"))
+            auto.add(row)
+        else:
+            if tpm_on:
+                title = "Automatic, with this PC's security chip" + (" and a PIN" if st.get("pin") == "yes" else "")
+                sub = ("The disk opens only in this PC, and only if nobody changed how it starts. "
+                       "The disk password still works.")
+            else:
+                title = "Type the disk password at every start"
+                sub = ("Turn on automatic unlock to start without the password. The disk then opens only "
+                       "in this PC, and only if nobody changed how it starts.")
+            row = Adw.ActionRow(title=title, subtitle=sub)
+            row.add_prefix(Gtk.Image(icon_name="security-high-symbolic" if tpm_on else "dialog-password-symbolic"))
+            btn = Gtk.Button(label="Turn off" if tpm_on else "Turn on", valign=Gtk.Align.CENTER,
+                             css_classes=[] if tpm_on else ["suggested-action"])
+            btn.connect("clicked", self.on_disable if tpm_on else self.on_enable, st)
+            row.add_suffix(btn)
+            auto.add(row)
+            if st.get("secureboot") != "on":
+                warn = Adw.ActionRow(
+                    title="Secure Boot is off",
+                    subtitle="Automatic unlock works, but protects less: turn on Secure Boot in the firmware "
+                             "settings, then turn automatic unlock off and on again here.")
+                warn.add_prefix(Gtk.Image(icon_name="dialog-warning-symbolic"))
+                auto.add(warn)
+            note = Adw.ActionRow(
+                title="After a firmware (BIOS) update",
+                subtitle="The PC may ask for the disk password once. Then turn automatic unlock off and "
+                         "on again here.")
+            note.add_prefix(Gtk.Image(icon_name="dialog-information-symbolic"))
+            auto.add(note)
+        page.add(auto)
+
+        # Recovery key
+        rec = Adw.PreferencesGroup(
+            title="Recovery key",
+            description="If you forget the password, or the security chip stops working, the recovery key "
+                        "is the only way to open the disk. Keep it somewhere safe, away from this PC.")
+        has_key = st.get("recovery_key") == "yes"
+        row = Adw.ActionRow(title="You have a recovery key" if has_key else "No recovery key yet",
+                            subtitle="Making a new one cancels the old one." if has_key
+                            else "Make one now and save it or write it down.")
+        row.add_prefix(Gtk.Image(icon_name="emblem-ok-symbolic" if has_key else "dialog-warning-symbolic"))
+        btn = Gtk.Button(label="Make a new key" if has_key else "Make a recovery key", valign=Gtk.Align.CENTER,
+                         css_classes=[] if has_key else ["suggested-action"])
+        btn.connect("clicked", self.on_recovery)
+        row.add_suffix(btn)
+        rec.add(row)
+        page.add(rec)
+        self.toasts.set_child(page)
+
+    # ---------- Work or school (company domain) ----------
+    def show_domain(self, r):
+        rc, out, err = r
+        if rc != 0:
+            self.toasts.set_child(Adw.StatusPage(icon_name="dialog-error-symbolic", title="Could not check this PC",
+                                                 description=err or "Close this window and try again."))
+            return
+        st = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        page = Adw.PreferencesPage()
+        if st.get("domain"):
+            g = Adw.PreferencesGroup(title="This PC is in a company domain",
+                                     description="People from the company sign in with their work user name and "
+                                                 "password. On the sign-in screen, type the user name (example: "
+                                                 "alex). Domain Admins are administrators on this PC.")
+            row = Adw.ActionRow(title=st["domain"], subtitle=f"Computer name: {st.get('computer', '')}")
+            row.add_prefix(Gtk.Image(icon_name="network-workgroup-symbolic"))
+            b = Gtk.Button(label="Leave", valign=Gtk.Align.CENTER, css_classes=["destructive-action"])
+            b.connect("clicked", self.on_domain_leave, st["domain"])
+            row.add_suffix(b)
+            g.add(row)
+            page.add(g)
+            self.toasts.set_child(page)
+            return
+        g = Adw.PreferencesGroup(
+            title="Join a company domain",
+            description="For PCs at work: company accounts can then sign in to this PC, and the company's "
+                        "administrators manage it. You need the domain name and an administrator account "
+                        "from your IT department. This PC must be on the company network.")
+        self.dom_name = Adw.EntryRow(title="Domain (example: company.local)")
+        self.dom_pc = Adw.EntryRow(title="Computer name (up to 15 letters and digits)")
+        pc = st.get("computer", "")
+        if pc in ("", "rok-os", "localhost", "fedora", "bazzite"):
+            try:
+                pc = "ROK-" + open("/etc/machine-id").read().strip()[:6].upper()
+            except OSError:
+                pc = "ROK-PC"
+        self.dom_pc.set_text(pc)
+        self.dom_user = Adw.EntryRow(title="Administrator user name (example: administrator)")
+        self.dom_pw = Adw.PasswordEntryRow(title="Administrator password")
+        for w in (self.dom_name, self.dom_pc, self.dom_user, self.dom_pw):
+            g.add(w)
+        page.add(g)
+        btns = Adw.PreferencesGroup()
+        b = Gtk.Button(label="Join", halign=Gtk.Align.END, css_classes=["suggested-action", "pill"])
+        b.connect("clicked", self.on_domain_join)
+        btns.add(b)
+        page.add(btns)
+        self.toasts.set_child(page)
+
+    def on_domain_join(self, _b):
+        name = self.dom_name.get_text().strip().lower()
+        pc = self.dom_pc.get_text().strip()
+        user = self.dom_user.get_text().strip()
+        if "\\" in user:   # COMPANY\admin -> admin
+            user = user.split("\\", 1)[1]
+        user = user.split("@", 1)[0]
+        pw = self.dom_pw.get_text()
+        if not (name and pc and user and pw):
+            self.toast("Fill in all four fields")
+            return
+        self.busy(f"Joining {name}…")
+
+        def work():
+            r = helper("domain", args=("discover", name))
+            if r[0] != 0:
+                return r
+            return helper("domain", stdin=pw + "\n", args=("join", name, user, pc))
+
+        def done(r):
+            if r[0] == 0:
+                d = Adw.AlertDialog(heading=f"Welcome to {name}",
+                                    body="Restart the PC, then sign in with a company user name and password.")
+                d.add_response("later", "Later")
+                d.add_response("restart", "Restart now")
+                d.set_response_appearance("restart", Adw.ResponseAppearance.SUGGESTED)
+                d.connect("response", lambda _d, resp: resp == "restart" and subprocess.Popen(["systemctl", "reboot"]))
+                d.present(self)
+            else:
+                self.toast(r[2] or "Could not join the domain")
+            self.refresh()
+        self.run_bg(work, done)
+
+    def on_domain_leave(self, _b, name):
+        d = Adw.AlertDialog(heading=f"Leave {name}?",
+                            body="Company accounts will no longer sign in to this PC. Their files stay on it.")
+        d.add_response("cancel", "Cancel")
+        d.add_response("leave", "Leave")
+        d.set_response_appearance("leave", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def on_response(_d, resp):
+            if resp == "leave":
+                self.busy("Leaving the domain…")
+                self.run_bg(lambda: helper("domain", args=("leave",)),
+                            lambda r: (self.toast("This PC left the domain" if r[0] == 0 else r[2]), self.refresh()))
+        d.connect("response", on_response)
+        d.present(self)
+
+    def poll_updates(self):
+        self._polling = False
+        self.run_bg(status, self.show)
+        return False
+
+    def updates_hero(self, st):
+        """Big state at the top, as in Windows Update: up to date / ready / updating / paused."""
+        if st.get("update_ready"):
+            icon, title, text = ("software-update-urgent-symbolic", "Restart to finish updating",
+                                 "The update is installed. It takes effect when the PC starts again"
+                                 + (": now, or by itself tonight if nobody is using the PC."
+                                    if st.get("updates_night_restart", "on") == "on" else "."))
+        elif st.get("updates_running") == "yes":
+            icon, title, text = ("software-update-available-symbolic", "Updating…",
+                                 "Downloading in the background. You can keep working.")
+        elif st.get("updates_auto") == "off":
+            icon, title, text = ("dialog-warning-symbolic", "Automatic updates are off",
+                                 "Security fixes wait until you check for updates.")
+        elif st.get("updates_paused_until"):
+            icon, title, text = ("dialog-warning-symbolic", "Updates are paused",
+                                 f"Until {st['updates_paused_until']}.")
+        else:
+            icon, title, text = ("emblem-ok-symbolic", "You're up to date",
+                                 f"ROK OS {st.get('version') or ''}".strip())
+        g = Adw.PreferencesGroup()
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18, margin_top=6, margin_bottom=6)
+        box.append(Gtk.Image(icon_name=icon, pixel_size=64))
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
+        col.append(Gtk.Label(label=title, xalign=0, css_classes=["title-1"]))
+        col.append(Gtk.Label(label=text, xalign=0, wrap=True, css_classes=["dim-label"]))
+        box.append(col)
+        g.add(box)
+        return g
+
+    def updates_group(self, st, hero=False):
+        """Automatic updates: uupd stages them; they apply at the next restart, never forced."""
+        g = Adw.PreferencesGroup(
+            title="" if hero else "Updates",
+            description=("ROK OS, its drivers and your apps update when you check for updates. "
+                         if st.get("updates_auto") == "off" else
+                         "ROK OS, its drivers and your apps update by themselves once a day. ")
+                        + "A new version is used from the next restart; the previous one can still be chosen "
+                          "when the PC starts, in case anything breaks.")
+        ready = st.get("update_ready", "")
+        paused = st.get("updates_paused_until", "")
+        if ready:
+            row = Adw.ActionRow(title="Update ready: restart to finish",
+                                subtitle=f"Version {ready} is installed and starts with the next restart.")
+            row.add_prefix(Gtk.Image(icon_name="view-refresh-symbolic"))
+            b = Gtk.Button(label="Restart now", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+            b.connect("clicked", self.on_restart)
+            row.add_suffix(b)
+            g.add(row)
+        if st.get("updates_running") == "yes":
+            row = Adw.ActionRow(title="Updating…", subtitle="Downloading in the background. You can keep working.")
+            row.add_prefix(Adw.Spinner())
+            g.add(row)
+        elif st.get("updates_auto") == "off":
+            row = Adw.ActionRow(title="Automatic updates are off",
+                                subtitle="Security fixes do not arrive by themselves. Use “Check now” from time "
+                                         "to time, or turn them back on.")
+            row.add_prefix(Gtk.Image(icon_name="dialog-warning-symbolic"))
+            b = Gtk.Button(label="Turn on", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+            b.connect("clicked", lambda *_: self.updates("auto", "Automatic updates are on", "on"))
+            row.add_suffix(b)
+            g.add(row)
+        elif paused:
+            row = Adw.ActionRow(title=f"Automatic updates are paused until {paused}",
+                                subtitle="Security fixes wait too. Updates start again by themselves on that day.")
+            row.add_prefix(Gtk.Image(icon_name="dialog-warning-symbolic"))
+            b = Gtk.Button(label="Resume", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+            b.connect("clicked", lambda *_: self.updates("resume", "Automatic updates are on"))
+            row.add_suffix(b)
+            g.add(row)
+        else:
+            row = Adw.ActionRow(title="Automatic updates are on",
+                                subtitle="Checked every day (at 4:00, or soon after the PC starts).")
+            row.add_prefix(Gtk.Image(icon_name="emblem-ok-symbolic"))
+            b = Gtk.Button(label="Pause 7 days", valign=Gtk.Align.CENTER)
+            b.connect("clicked", lambda *_: self.updates("pause", "Automatic updates paused for 7 days", "7"))
+            row.add_suffix(b)
+            off = Gtk.Button(label="Turn off", valign=Gtk.Align.CENTER)
+            off.connect("clicked", self.on_updates_off)
+            row.add_suffix(off)
+            g.add(row)
+        night = Adw.SwitchRow(
+            title="Restart at night to finish updates",
+            subtitle="Around 5:00, only if nobody is using the PC and it is plugged in. Open apps close, as "
+                     "with Windows; save your work before you leave the PC.",
+            active=st.get("updates_night_restart", "on") == "on")
+        night.add_prefix(Gtk.Image(icon_name="weather-clear-night-symbolic"))
+        night.connect("notify::active", lambda r, *_: self.updates(
+            "night-restart", "Restart at night is " + ("on" if r.get_active() else "off"),
+            "on" if r.get_active() else "off"))
+        g.add(night)
+        if st.get("updates_running") != "yes":
+            now = Adw.ActionRow(title="Check for updates",
+                                subtitle=f"This PC runs version {st.get('version') or 'unknown'}.")
+            now.add_prefix(Gtk.Image(icon_name="software-update-available-symbolic"))
+            b = Gtk.Button(label="Check now", valign=Gtk.Align.CENTER,
+                           css_classes=["suggested-action"] if hero and not ready else [])
+            b.connect("clicked", lambda *_: self.updates("now", "Checking for updates in the background"))
+            now.add_suffix(b)
+            g.add(now)
+        return g
+
+    def on_updates_off(self, _b):
+        d = Adw.AlertDialog(heading="Turn off automatic updates?",
+                            body="ROK OS, its drivers and your apps will no longer update by themselves, so "
+                                 "security fixes wait until you press “Check now”. To stop updates for a "
+                                 "short time, “Pause 7 days” is safer.")
+        d.add_response("cancel", "Cancel")
+        d.add_response("off", "Turn off")
+        d.set_response_appearance("off", Adw.ResponseAppearance.DESTRUCTIVE)
+        d.connect("response", lambda _d, resp: resp == "off" and self.updates(
+            "auto", "Automatic updates are off", "off"))
+        d.present(self)
+
+    def updates(self, action, done_text, *extra):
+        self.busy("Please wait…")
+        self.run_bg(lambda: helper("updates", args=(action, *extra)),
+                    lambda r: (self.toast(done_text if r[0] == 0 else (r[2] or "Could not change updates")),
+                               self.refresh()))
+
+    def on_restart(self, _b):
+        d = Adw.AlertDialog(heading="Restart now?",
+                            body="Save your work first. The PC starts again with the new version.")
+        d.add_response("cancel", "Later")
+        d.add_response("restart", "Restart")
+        d.set_response_appearance("restart", Adw.ResponseAppearance.SUGGESTED)
+
+        def on_response(_d, resp):
+            if resp == "restart":
+                subprocess.Popen(["systemctl", "reboot"])
+        d.connect("response", on_response)
+        d.present(self)
+
+    def permissions_group(self):
+        g = Adw.PreferencesGroup(title="App permissions")
+        row = Adw.ActionRow(
+            title="What each app may use",
+            subtitle="Files, camera, microphone, network, location: see and change it for every app installed "
+                     "from the app store.")
+        row.add_prefix(Gtk.Image(icon_name="preferences-system-privacy-symbolic"))
+        b = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
+        b.connect("clicked", lambda *_: subprocess.Popen(["systemsettings", "kcm_app-permissions"]))
+        row.add_suffix(b)
+        g.add(row)
+        return g
+
+    AV_MODES = (
+        ("ondemand", "On demand (recommended)",
+         "Checks new downloads and every new Windows program before its first run. Uses no memory "
+         "between checks."),
+        ("realtime", "Always on",
+         "Also checks files in your folders whenever they are opened. Uses about 1 GB of memory all "
+         "the time."),
+        ("off", "Off", "Nothing is checked."),
+    )
+
+    def antivirus_group(self, st):
+        """Virus protection (ClamAV): mode, database, quarantine."""
+        g = Adw.PreferencesGroup(
+            title="Virus protection",
+            description="ClamAV, a free virus scanner. The first time it is turned on, it downloads its "
+                        "virus list (about 110 MB) and then updates it once a day.")
+        mode = st.get("antivirus", "off")
+        first = None
+        for key, title, sub in self.AV_MODES:
+            row = Adw.ActionRow(title=title, subtitle=sub)
+            check = Gtk.CheckButton(valign=Gtk.Align.CENTER, active=(key == mode))
+            if first:
+                check.set_group(first)
+            first = first or check
+            check.connect("toggled", self.on_av_mode, key, mode)
+            row.add_prefix(check)
+            row.set_activatable_widget(check)
+            g.add(row)
+        if mode != "off":
+            if st.get("antivirus_db"):
+                txt = f"Virus list updated {st['antivirus_db']}"
+                sub = "Updated automatically once a day while the PC is online."
+            else:
+                txt = "Downloading the virus list…"
+                sub = "Checks start as soon as it is ready (a few minutes)."
+            info = Adw.ActionRow(title=txt, subtitle=sub)
+            info.add_prefix(Gtk.Image(icon_name="emblem-ok-symbolic" if st.get("antivirus_db")
+                                      else "folder-download-symbolic"))
+            g.add(info)
+        items = self.quarantine_items()
+        if items:
+            q = Adw.ActionRow(title=f"{len(items)} dangerous file{'s' if len(items) != 1 else ''} in quarantine",
+                              subtitle="They cannot run. Latest: " + os.path.basename(items[-1][1]))
+            q.add_prefix(Gtk.Image(icon_name="dialog-warning-symbolic"))
+            b = Gtk.Button(label="Delete all", valign=Gtk.Align.CENTER, css_classes=["destructive-action"])
+            b.connect("clicked", self.on_quarantine_delete)
+            q.add_suffix(b)
+            g.add(q)
+        return g
+
+    @staticmethod
+    def quarantine_dir():
+        return os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "rok", "quarantine")
+
+    def quarantine_items(self):
+        """[(date, original path, threat)] from the user's quarantine index."""
+        try:
+            with open(os.path.join(self.quarantine_dir(), "index.tsv"), encoding="utf-8") as f:
+                return [tuple(line.rstrip("\n").split("\t", 2)) for line in f if line.count("\t") >= 2]
+        except OSError:
+            return []
+
+    def on_quarantine_delete(self, _b):
+        d = Adw.AlertDialog(heading="Delete the files in quarantine?",
+                            body="They are deleted for good. This cannot be undone.")
+        d.add_response("cancel", "Cancel")
+        d.add_response("delete", "Delete")
+        d.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def on_response(_d, resp):
+            if resp != "delete":
+                return
+            q = self.quarantine_dir()
+            for name in os.listdir(q):
+                path = os.path.join(q, name)
+                try:
+                    os.chmod(path, 0o600)
+                    os.remove(path)
+                except OSError:
+                    pass
+            self.toast("Quarantine emptied")
+            self.refresh()
+        d.connect("response", on_response)
+        d.present(self)
+
+    def on_av_mode(self, check, key, current):
+        if not check.get_active() or key == current:
+            return
+        costs = {"ondemand": "ROK OS downloads the virus list (about 110 MB) and checks new downloads and new "
+                             "Windows programs. Memory is used only while a check runs.",
+                 "realtime": "Every file you open is checked. This uses about 1 GB of memory all the time, "
+                             "which games and apps cannot use.",
+                 "off": "New downloads and Windows programs will not be checked for viruses."}
+        titles = {"ondemand": "Turn on virus protection?", "realtime": "Check every file when it is opened?",
+                  "off": "Turn off virus protection?"}
+        d = Adw.AlertDialog(heading=titles[key], body=costs[key])
+        d.add_response("cancel", "Cancel")
+        d.add_response("ok", "Turn off" if key == "off" else "Turn on")
+        d.set_response_appearance("ok", Adw.ResponseAppearance.DESTRUCTIVE if key == "off"
+                                  else Adw.ResponseAppearance.SUGGESTED)
+        d.set_close_response("cancel")
+
+        def on_response(_d, resp):
+            if resp != "ok":
+                self.refresh()   # puts the radio buttons back
+                return
+            self.busy("Changing virus protection…")
+            self.run_bg(lambda: helper("antivirus", args=(key,)), lambda r: self.done_av(r, key))
+        d.connect("response", on_response)
+        d.present(self)
+
+    def done_av(self, r, key):
+        rc, _out, err = r
+        if rc == 0:
+            # This user's watchers (Downloads, "Always on" notifications) follow at once.
+            units = ["rok-av-downloads.path", "rok-av-onaccess.path"]
+            subprocess.run(["systemctl", "--user", "stop" if key == "off" else "start", *units],
+                           capture_output=True)
+            self.toast({"off": "Virus protection is off", "ondemand": "Virus protection is on",
+                        "realtime": "Virus protection is always on"}[key])
+        else:
+            self.toast(err or "Could not change virus protection")
+        self.refresh()
+
+    def secure_boot_group(self, st):
+        """Secure Boot state and the ROK OS key (signs the kernel and drivers)."""
+        g = Adw.PreferencesGroup(
+            title="Secure Boot",
+            description="Secure Boot lets the PC start only software signed by a trusted key, so malware "
+                        "cannot hide in the start-up process.")
+        on = st.get("secureboot") == "on"
+        key = st.get("secureboot_key", "missing")
+        if key == "unsupported":
+            row = Adw.ActionRow(title="Not available",
+                                subtitle="This PC starts in legacy (BIOS) mode, which has no Secure Boot.")
+            row.add_prefix(Gtk.Image(icon_name="dialog-information-symbolic"))
+            g.add(row)
+            return g
+        if on:
+            row = Adw.ActionRow(title="Secure Boot is on", subtitle="This PC starts only signed software.")
+            row.add_prefix(Gtk.Image(icon_name="emblem-ok-symbolic"))
+        else:
+            row = Adw.ActionRow(
+                title="Secure Boot is off",
+                subtitle=("ROK OS is ready for it: turn it on in the firmware settings (often called BIOS: "
+                          "press Del or F2 while the PC starts, look for “Secure Boot”)."
+                          if key == "enrolled" else
+                          "Prepare the ROK OS key below first, then turn it on in the firmware settings."))
+            row.add_prefix(Gtk.Image(icon_name="dialog-warning-symbolic"))
+        g.add(row)
+        if key == "enrolled":
+            k = Adw.ActionRow(title="ROK OS key is enrolled",
+                              subtitle="The PC trusts the key that signs the ROK OS kernel and drivers.")
+            k.add_prefix(Gtk.Image(icon_name="emblem-ok-symbolic"))
+        elif key == "pending":
+            k = Adw.ActionRow(title="Ready: restart to finish",
+                              subtitle="A blue screen appears at the next start. Follow the steps to finish.")
+            k.add_prefix(Gtk.Image(icon_name="view-refresh-symbolic"))
+            b = Gtk.Button(label="Show the steps", valign=Gtk.Align.CENTER)
+            b.connect("clicked", lambda *_: self.show_mok_steps())
+            k.add_suffix(b)
+        else:
+            k = Adw.ActionRow(title="ROK OS key is not enrolled yet",
+                              subtitle="Needed before turning Secure Boot on, otherwise the PC will not start "
+                                       "ROK OS. Takes one restart.")
+            k.add_prefix(Gtk.Image(icon_name="dialog-warning-symbolic"))
+            b = Gtk.Button(label="Prepare", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+            b.connect("clicked", self.on_enroll)
+            k.add_suffix(b)
+        g.add(k)
+        return g
+
+    def on_enroll(self, _b):
+        self.busy("Preparing the ROK OS key…")
+        self.run_bg(lambda: helper("secureboot-enroll"), self.done_enroll)
+
+    def done_enroll(self, r):
+        rc, _out, err = r
+        if rc != 0:
+            self.toast(err or "Could not prepare the key")
+            self.refresh()
+            return
+        self.show_mok_steps()
+        self.refresh()
+
+    def show_mok_steps(self):
+        steps = Gtk.Label(wrap=True, xalign=0, use_markup=True, label=(
+            "1. Restart the PC. A blue screen, <b>Perform MOK management</b>, appears. "
+            "Use the keyboard (arrow keys and Enter); the mouse does not work there.\n\n"
+            "2. Choose <b>Enroll MOK</b>, then <b>Continue</b>, then <b>Yes</b>.\n\n"
+            "3. Type the password <b>universalblue</b> and press Enter. Nothing shows while you type. "
+            "The screen uses the US keyboard layout.\n\n"
+            "4. Choose <b>Reboot</b>.\n\n"
+            "5. To turn on Secure Boot: open the firmware settings (press Del or F2 while the PC starts), "
+            "set <b>Secure Boot</b> to Enabled, save and exit.\n\n"
+            "If you miss the blue screen, open Device Security again: it shows the steps until the key "
+            "is enrolled."))
+        d = Adw.AlertDialog(heading="Finish at the next restart", extra_child=steps)
+        d.add_response("ok", "OK")
+        d.set_default_response("ok")
+        d.present(self)
+
+    # ---------- actions ----------
+    def ask(self, heading, body, extra=None, confirm="Continue", pin=False):
+        """Dialog with the disk password (and optional PIN); calls back with (password, pin)."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        pw = Adw.PasswordEntryRow(title="Disk password")
+        lst = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+        lst.append(pw)
+        pin_row = pin2_row = None
+        if pin:
+            pin_row = Adw.PasswordEntryRow(title="PIN (optional, 4 or more characters)")
+            pin2_row = Adw.PasswordEntryRow(title="PIN again")
+            lst.append(pin_row)
+            lst.append(pin2_row)
+        box.append(lst)
+        if extra:
+            box.append(Gtk.Label(label=extra, wrap=True, xalign=0, css_classes=["dim-label"]))
+        d = Adw.AlertDialog(heading=heading, body=body, extra_child=box)
+        d.add_response("cancel", "Cancel")
+        d.add_response("ok", confirm)
+        d.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        d.set_default_response("ok")
+        d.set_close_response("cancel")
+        result = {}
+
+        def on_response(_d, resp):
+            if resp != "ok":
+                return
+            p1 = pin_row.get_text() if pin_row else ""
+            p2 = pin2_row.get_text() if pin2_row else ""
+            if p1 != p2:
+                self.toast("The two PINs are not the same. Nothing was changed.")
+                return
+            if p1 and len(p1) < 4:
+                self.toast("The PIN needs at least 4 characters. Nothing was changed.")
+                return
+            result["cb"](pw.get_text(), p1)
+
+        d.connect("response", on_response)
+        return d, result
+
+    def on_enable(self, _b, st):
+        extra = None
+        if st.get("cpu") == "amd":
+            extra = ("This PC has an AMD processor. On older AMD chips (Ryzen 1000 to 5000 series) the "
+                     "built-in security chip has a known weakness: someone who steals the PC could get "
+                     "around automatic unlock. Use a PIN, or keep typing the password. Newer chips are "
+                     "safe after a firmware (BIOS) update.")
+        d, res = self.ask(
+            "Unlock automatically?",
+            "The PC will start without the disk password. A PIN makes it safer: it is asked at every "
+            "start, but it is short and easy to remember.",
+            extra=extra, confirm="Turn on", pin=True)
+
+        def go(password, pin):
+            self.busy("Turning on automatic unlock…")
+            self.run_bg(lambda: helper("enable", f"{password}\n{pin}\n"), self.done_enable)
+        res["cb"] = go
+        d.present(self)
+
+    def done_enable(self, r):
+        rc, _out, err = r
+        self.toast("Automatic unlock is on" if rc == 0 else (err or "Could not turn on automatic unlock"))
+        self.refresh()
+
+    def on_disable(self, _b, _st):
+        d = Adw.AlertDialog(heading="Turn off automatic unlock?",
+                            body="You will type the disk password at every start.")
+        d.add_response("cancel", "Cancel")
+        d.add_response("off", "Turn off")
+        d.set_response_appearance("off", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def on_response(_d, resp):
+            if resp == "off":
+                self.busy("Turning off automatic unlock…")
+                self.run_bg(lambda: helper("disable"), lambda r: (
+                    self.toast("Automatic unlock is off" if r[0] == 0 else (r[2] or "Could not turn it off")),
+                    self.refresh()))
+        d.connect("response", on_response)
+        d.present(self)
+
+    def on_recovery(self, _b):
+        d, res = self.ask("Make a recovery key",
+                          "Enter the disk password. A new key replaces any recovery key you made before.",
+                          confirm="Make key")
+
+        def go(password, _pin):
+            self.busy("Making a recovery key…")
+            self.run_bg(lambda: helper("recovery", f"{password}\n"), self.show_key)
+        res["cb"] = go
+        d.present(self)
+
+    def show_key(self, r):
+        rc, out, err = r
+        key = out.strip().splitlines()[-1] if rc == 0 and out.strip() else ""
+        if not key:
+            self.toast(err or "Could not make a recovery key")
+            self.refresh()
+            return
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        label = Gtk.Label(label=key, selectable=True, wrap=True, css_classes=["rok-key"])
+        box.append(label)
+        d = Adw.AlertDialog(
+            heading="Your recovery key",
+            body="Write it down or save it to a USB stick, and keep it away from this PC. "
+                 "It will not be shown again.",
+            extra_child=box)
+        d.add_response("save", "Save to file…")
+        d.add_response("done", "I saved it")
+        d.set_response_appearance("done", Adw.ResponseAppearance.SUGGESTED)
+        d.set_close_response("done")
+
+        def on_response(_d, resp):
+            if resp == "save":
+                self.save_key(key)
+            self.refresh()
+        d.connect("response", on_response)
+        d.present(self)
+
+    def save_key(self, key):
+        chooser = Gtk.FileDialog(title="Save the recovery key", initial_name="ROK OS recovery key.txt")
+
+        def done(c, result):
+            try:
+                f = c.save_finish(result)
+            except GLib.Error:
+                return
+            text = (f"ROK OS disk recovery key\nPC: {os.uname().nodename}\n\n{key}\n\n"
+                    "Type it instead of the disk password when the PC asks for it at start.\n")
+            try:
+                f.replace_contents(text.encode(), None, False, Gio.FileCreateFlags.PRIVATE, None)
+                self.toast("Recovery key saved")
+            except GLib.Error as e:
+                self.toast(f"Could not save: {e.message}")
+        chooser.save(self, None, done)
+
+    # ---------- helpers ----------
+    def busy(self, text):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, valign=Gtk.Align.CENTER)
+        box.append(Adw.Spinner(width_request=48, height_request=48))
+        box.append(Gtk.Label(label=text, css_classes=["title-4"]))
+        self.toasts.set_child(box)
+
+    def run_bg(self, work, done):
+        def worker():
+            r = work()
+            GLib.idle_add(lambda: done(r) and False)
+        import threading
+        threading.Thread(target=worker, daemon=True).start()
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text, timeout=6))
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.connect("startup", rok_titlebar)
+
+    def do_activate(self):
+        (self.get_active_window() or Window(self)).present()
+
+
+if __name__ == "__main__":
+    raise SystemExit(App().run([a for a in sys.argv if a not in ("--updates", "--domain")]))

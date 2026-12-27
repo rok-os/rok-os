@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# gpupdate — refresh Group Policy now, as on Windows (gpupdate, gpupdate /force).
+# Needs an administrator (sudo / Domain Admins).
+force=""
+for a in "$@"; do case "${a,,}" in /force|--force|-f) force=--force ;; esac; done
+if [[ ${EUID} -ne 0 ]]; then exec sudo "$0" "$@"; fi
+echo "Updating policy..."
+if [[ -n "${force}" ]]; then /usr/libexec/rok/rok-gpupdate --force; else systemctl start rok-gpupdate.service; fi
+rc=$?
+if [[ ${rc} -eq 0 ]]; then echo "Computer Policy update has completed successfully."
+else echo "Computer Policy update failed. Details: journalctl -u rok-gpupdate"; fi
+exit ${rc}

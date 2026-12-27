@@ -1,0 +1,422 @@
+#!/usr/bin/env bash
+# rok-install-apps — installs the apps chosen in "Welcome to ROK OS" (rok-welcome), one by one,
+# for the current user (Flathub, no password). Runs as its own user unit, so it keeps going after
+# the welcome window closes. Progress for the welcome window: ~/.local/state/rok/install-status
+# (one line per app: "<id>\t<waiting|installing|done|failed|opened>").
+#
+# Usage: rok-install-apps [--no-steam] [--desktop] <id>...
+#          ids: firefox chrome brave edge libreoffice onlyoffice m365 thunderbird okular vlc
+#               steam epic gog discord minecraft ubisoft ea battlenet claude
+#          --default-browser <firefox|chrome|brave|edge>  set it as the default once it is installed
+#          --no-steam  hide Steam from the Start menu (it stays installed, uses nothing)
+#          --firefox show|hide  (older Welcome) show or hide a system Firefox in the Start menu
+#          --desktop   also put a shortcut for each app on the desktop
+set -uo pipefail
+
+STATE="${XDG_STATE_HOME:-${HOME}/.local/state}/rok"
+STATUS="${STATE}/install-status"
+LOG="${STATE}/install-apps.log"
+APPS="${XDG_DATA_HOME:-${HOME}/.local/share}/applications"
+mkdir -p "${STATE}" "${APPS}"
+
+declare -A FLATPAK=(
+    [firefox]=org.mozilla.firefox             # no browser comes with ROK OS: the user picks one in Welcome
+    [chrome]=com.google.Chrome                # Google's own build, downloaded from Google by Flathub
+    [brave]=com.brave.Browser
+    [edge]=com.microsoft.Edge                 # Microsoft's build, downloaded on this PC (none in the image)
+    [discord]=dev.vencord.Vesktop             # Discord; shares screen with sound on Wayland
+    [minecraft]=com.mojang.Minecraft          # official Minecraft Launcher (Java Edition)
+    [libreoffice]=org.libreoffice.LibreOffice
+    [onlyoffice]=org.onlyoffice.desktopeditors
+    [thunderbird]=org.mozilla.Thunderbird
+    [okular]=org.kde.okular                   # PDF (Adobe Reader has no Linux version)
+    [vlc]=org.videolan.VLC
+    # Optional apps from Welcome (2026-12-19), all off by default. Zoom, Viber, Spotify, AnyDesk and
+    # VS Code are the makers' own apps, which Flathub downloads from the maker while installing.
+    [telegram]=org.telegram.desktop
+    [signal]=org.signal.Signal
+    [zoom]=us.zoom.Zoom
+    [viber]=com.viber.Viber
+    [spotify]=com.spotify.Client
+    [gimp]=org.gimp.GIMP
+    [kdenlive]=org.kde.kdenlive
+    [obs]=com.obsproject.Studio
+    [audacity]=org.audacityteam.Audacity
+    [handbrake]=fr.handbrake.ghb
+    [bitwarden]=com.bitwarden.desktop
+    [keepassxc]=org.keepassxc.KeePassXC
+    [rustdesk]=com.rustdesk.RustDesk
+    [anydesk]=com.anydesk.Anydesk
+    [qbittorrent]=org.qbittorrent.qBittorrent
+    [vscode]=com.visualstudio.code
+    [putty]=uk.org.greenend.chiark.sgtatham.putty
+    [filezilla]=org.filezillaproject.Filezilla
+    [winbox]=com.mikrotik.WinBox
+    [wireshark]=org.wireshark.Wireshark
+    [angryip]=org.angryip.ipscan
+    [dropbox]=com.dropbox.Client
+)
+# Start-menu entry of each app, and the plain name people know it by (Heroic -> the stores it opens).
+declare -A DESKTOP_ID=( [firefox]=org.mozilla.firefox.desktop [chrome]=com.google.Chrome.desktop
+                        [brave]=com.brave.Browser.desktop [edge]=com.microsoft.Edge.desktop
+                        [steam]=steam.desktop [epic]=org.rokos.Epic.desktop
+                        [gog]=org.rokos.GOG.desktop
+                        [discord]=dev.vencord.Vesktop.desktop [minecraft]=com.mojang.Minecraft.desktop
+                        [libreoffice]=org.libreoffice.LibreOffice.desktop
+                        [onlyoffice]=org.onlyoffice.desktopeditors.desktop
+                        [thunderbird]=org.mozilla.Thunderbird.desktop [okular]=org.kde.okular.desktop
+                        [vlc]=org.videolan.VLC.desktop [m365]=rok-microsoft365.desktop )
+declare -A MENU_NAME=( [discord]=Discord )
+declare -A MENU_COMMENT=( [discord]="Chat and voice (Vesktop, a Discord app that shares the screen with sound)" )
+DESKTOP_SHORTCUTS=0
+# Windows stores: the official installer from the store's own site, run silently with rok-run
+# (Proton, sandbox, virus check) into the shared Windows folder. No questions, as with the
+# Flatpak apps; rok-run turns the store's Windows shortcut into a Start-menu entry.
+# Installer URLs and options as in the Lutris install scripts (lutris.net, GPL-3.0).
+declare -A WIN_URL=(
+    [ubisoft]=https://ubistatic3-a.akamaihd.net/orbit/launcher_installer/UbisoftConnectInstaller.exe
+    [ea]=https://origin-a.akamaihd.net/EA-Desktop-Client-Download/installer-releases/EAappInstaller.exe
+    [battlenet]="https://www.battle.net/download/getInstallerForGame?os=win&version=LIVE&gameProgram=BATTLENET_APP" )
+declare -A WIN_FILE=( [ubisoft]=UbisoftConnectInstaller.exe [ea]=EAappInstaller.exe [battlenet]=Battle.net-Setup.exe )
+# Silent options (win_args): Ubisoft (NSIS) /S; the EA app installs without questions and must not
+# start itself; Battle.net installs without questions, then shows its own sign-in window.
+# The store's main program, file name or path under Program Files (found = installed).
+declare -A WIN_EXE=( [ubisoft]="Ubisoft/Ubisoft Game Launcher/UbisoftConnect.exe"
+                     [ea]=EALauncher.exe [battlenet]="Battle.net/Battle.net Launcher.exe" )
+# Game stores live in the games folder and run with Proton (rok-run ROK_FORCE_GAME), so the games
+# they start get DXVK/VKD3D; everyday Windows programs stay in ~/.local/share/rok/windows.
+WIN_PREFIX="${ROK_GAMES_PREFIX:-${HOME}/.local/share/rok/games}"
+export ROK_FORCE_GAME=1
+declare -A NAME=( [firefox]=Firefox [chrome]="Google Chrome" [brave]=Brave [edge]="Microsoft Edge" [steam]=Steam [epic]="Epic Games" [gog]=GOG [discord]=Discord
+                  [minecraft]="Minecraft Launcher" [ubisoft]="Ubisoft Connect" [ea]="EA app"
+                  [battlenet]=Battle.net [claude]=Claude [libreoffice]=LibreOffice [onlyoffice]=ONLYOFFICE
+                  [m365]="Microsoft 365" [thunderbird]=Thunderbird [okular]=Okular [vlc]=VLC
+                  [whatsapp]=WhatsApp [teams]="Microsoft Teams" [telegram]=Telegram [signal]=Signal
+                  [zoom]=Zoom [viber]=Viber [spotify]=Spotify [gimp]=GIMP [kdenlive]=Kdenlive
+                  [obs]="OBS Studio" [audacity]=Audacity [handbrake]=HandBrake [bitwarden]=Bitwarden
+                  [keepassxc]=KeePassXC [rustdesk]=RustDesk [anydesk]=AnyDesk [qbittorrent]=qBittorrent
+                  [vscode]="Visual Studio Code" [putty]=PuTTY [filezilla]=FileZilla [winbox]=WinBox
+                  [wireshark]=Wireshark [angryip]="Angry IP Scanner" [dropbox]=Dropbox
+                  [rdp]="Remote Desktop Connection" [fortivpn]="FortiGate VPN" [openvpn]=OpenVPN
+                  [unifivpn]=WireGuard [unifi]="UniFi Endpoint" )
+# Web apps: a Start-menu entry that opens the service in the default browser (nothing to download).
+declare -A WEB_URL=( [m365]=https://www.microsoft365.com/ [whatsapp]=https://web.whatsapp.com/
+                     [teams]=https://teams.microsoft.com/ )
+declare -A WEB_COMMENT=( [m365]="Word, Excel, PowerPoint and Outlook on the web (opens in your browser)"
+                         [whatsapp]="WhatsApp chats on this PC (link your phone; opens in your browser)"
+                         [teams]="Microsoft Teams meetings and chat (opens in your browser)" )
+declare -A WEB_ICON=( [m365]=applications-office [whatsapp]=internet-chat [teams]=internet-chat )
+declare -A WEB_FILE=( [m365]=rok-microsoft365.desktop [whatsapp]=rok-web-whatsapp.desktop
+                      [teams]=rok-web-teams.desktop )
+DESKTOP_ID[whatsapp]=rok-web-whatsapp.desktop
+DESKTOP_ID[teams]=rok-web-teams.desktop
+DESKTOP_ID[rdp]=org.kde.krdc.desktop
+DESKTOP_ID[fortivpn]=org.rokos.Vpn.desktop
+DESKTOP_ID[openvpn]=org.rokos.Vpn.desktop
+DESKTOP_ID[unifivpn]=org.rokos.Vpn.desktop
+DESKTOP_ID[unifi]=unifi-endpoint.desktop
+
+set_state() { # set_state <id> <state>
+    local tmp="${STATUS}.tmp"
+    { grep -v "^$1	" "${STATUS}" 2>/dev/null; printf '%s\t%s\n' "$1" "$2"; } > "${tmp}"
+    mv -f "${tmp}" "${STATUS}"
+}
+
+notify() { command -v notify-send >/dev/null 2>&1 && notify-send --app-name="ROK OS" --icon=rok-logo "$@" 2>/dev/null; return 0; }
+
+store_menu() { # store_menu <desktop file> — GOG (rok-gog) and Epic (rok-epic) are in the image,
+    # hidden from the menu until chosen in Welcome
+    local sys=/usr/share/applications/$1
+    [[ -f "${sys}" ]] && sed -e '/^NoDisplay=/d' -e '/^Hidden=/d' "${sys}" > "${APPS}/$1"
+}
+
+steam_menu() { # steam_menu show|hide — Steam is in the image but hidden from the menu until chosen
+    local sys=/usr/share/applications/steam.desktop
+    [[ -f "${sys}" ]] || return 0
+    if [[ "$1" == hide ]]; then
+        printf '[Desktop Entry]\nType=Application\nName=Steam\nNoDisplay=true\nHidden=true\n' > "${APPS}/steam.desktop"
+    else
+        # Our own copy without NoDisplay wins over the hidden system entry.
+        sed -e '/^NoDisplay=/d' -e '/^Hidden=/d' "${sys}" > "${APPS}/steam.desktop"
+    fi
+}
+
+firefox_menu() { # firefox_menu show|hide — Firefox is part of the system; Welcome lets people hide it
+    local own="${APPS}/org.mozilla.firefox.desktop"
+    if [[ "$1" == hide ]]; then
+        printf '[Desktop Entry]\nType=Application\nName=Firefox\nNoDisplay=true\nHidden=true\n' > "${own}"
+    elif [[ -f "${own}" ]] && grep -q '^NoDisplay=true' "${own}"; then
+        rm -f "${own}"
+    fi
+}
+
+builtin_menu() { # builtin_menu <desktop file> [name] [comment] — show an app that is in the image but
+    # hidden from the clean Start menu (KRDC, VPN entries), optionally under a name people know
+    local sys=/usr/share/applications/$1
+    [[ -f "${sys}" ]] || return 1
+    sed -e '/^NoDisplay=/d' -e '/^Hidden=/d' -e '/^Name\[/d' -e '/^GenericName\[/d' -e '/^Comment\[/d' \
+        ${2:+-e "s|^Name=.*|Name=$2|"} ${3:+-e "s|^Comment=.*|Comment=$3|"} "${sys}" > "${APPS}/$1"
+}
+
+web_shortcut() { # web_shortcut <id> — Microsoft 365, WhatsApp, Teams on the web: a Start-menu entry
+    local id=$1 cat=Network
+    [[ "${id}" == m365 ]] && cat=Office
+    printf '[Desktop Entry]\nType=Application\nName=%s\nComment=%s\nExec=xdg-open %s\nIcon=%s\nCategories=%s;\n' \
+        "${NAME[${id}]}" "${WEB_COMMENT[${id}]}" "${WEB_URL[${id}]}" "${WEB_ICON[${id}]}" "${cat}" \
+        > "${APPS}/${WEB_FILE[${id}]}"
+}
+
+finish_app() { # finish_app <id> — friendly menu name, optional desktop shortcut
+    local id=$1 file="" dir name desk src=""
+    file=${DESKTOP_ID[${id}]:-}
+    # Flatpak apps: their Start entry is named after the app id.
+    [[ -z "${file}" && -n "${FLATPAK[${id}]:-}" ]] && file="${FLATPAK[${id}]}.desktop"
+    [[ -n "${file}" ]] || return 0
+    for dir in "${APPS}" "${XDG_DATA_HOME:-${HOME}/.local/share}/flatpak/exports/share/applications"                /var/lib/flatpak/exports/share/applications /usr/share/applications; do
+        [[ -f "${dir}/${file}" ]] && { src="${dir}/${file}"; break; }
+    done
+    [[ -n "${src:-}" ]] || return 0
+    name=${MENU_NAME[${id}]:-}
+    if [[ -n "${name}" ]]; then
+        # A copy in ~/.local/share/applications wins over the app's own entry.
+        sed -e "s|^Name=.*|Name=${name}|" -e "s|^Comment=.*|Comment=${MENU_COMMENT[${id}]}|"             -e '/^Name\[/d' -e '/^Comment\[/d' "${src}" > "${APPS}/${file}"
+        src="${APPS}/${file}"
+    fi
+    if ((DESKTOP_SHORTCUTS)); then
+        desk=$(xdg-user-dir DESKTOP 2>/dev/null || echo "${HOME}/Desktop")
+        mkdir -p "${desk}"
+        install -m 0755 "${src}" "${desk}/${file}"   # executable = trusted launcher in KDE
+    fi
+}
+
+flathub() {
+    flatpak remote-list --user 2>/dev/null | grep -q '^flathub' \
+        || flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo >> "${LOG}" 2>&1
+}
+
+win_exe_found() { # win_exe_found <id> — the store's main program exists in the Windows folder
+    local d
+    for d in "${WIN_PREFIX}/drive_c/Program Files" "${WIN_PREFIX}/drive_c/Program Files (x86)"; do
+        [[ -d "${d}" ]] || continue
+        if [[ "${WIN_EXE[$1]}" == */* ]]; then [[ -f "${d}/${WIN_EXE[$1]}" ]] && return 0
+        else find "${d}" -maxdepth 5 -iname "${WIN_EXE[$1]}" -print -quit 2>/dev/null | grep -q . && return 0
+        fi
+    done
+    return 1
+}
+
+install_windows_store() { # install_windows_store <id>
+    # The installer must be where the games sandbox (rok-run, Proton) can see it: ~/Games, not ~/.local/state.
+    local id=$1 dir="${HOME}/Games/.rok-installers" file pid i
+    if win_exe_found "${id}"; then set_state "${id}" "done"; return; fi
+    mkdir -p "${dir}"; file="${dir}/${WIN_FILE[${id}]}"
+    set_state "${id}" "installing 1"
+    if ! curl -fsSL --retry 3 -o "${file}.part" "${WIN_URL[${id}]}" >> "${LOG}" 2>&1; then
+        rm -f "${file}.part"; set_state "${id}" failed; return
+    fi
+    mv -f "${file}.part" "${file}"
+    # The first Windows program also downloads Proton (~2 GB): part 2 covers both.
+    set_state "${id}" "installing 2"
+    local args=()
+    case "${id}" in
+        ubisoft)   args=(/S) ;;
+        ea)        args=(EAX_LAUNCH_CLIENT=0) ;;
+        battlenet) args=(--lang=enUS "--installpath=C:\\Program Files (x86)\\Battle.net") ;;
+    esac
+    local before; before=$(ls "${APPS}/rok-windows" 2>/dev/null)
+    export ROK_DESKTOP_ICONS="${DESKTOP_SHORTCUTS}"
+    rok-run "${file}" "${args[@]}" >> "${LOG}" 2>&1 &
+    pid=$!
+    # Installers that open the store's sign-in window at the end (Battle.net) keep running: ready as
+    # soon as the program is on disk; the Start-menu entry is added then, not when the window closes.
+    for ((i = 0; i < 3600; i += 5)); do
+        win_exe_found "${id}" && break
+        kill -0 "${pid}" 2>/dev/null || break
+        sleep 5
+    done
+    if ! win_exe_found "${id}"; then
+        wait "${pid}" 2>/dev/null
+        win_exe_found "${id}" || { set_state "${id}" failed; return; }
+    fi
+    sleep 5   # let the installer write its shortcuts
+    rok-run --import-shortcuts >> "${LOG}" 2>&1
+    # The store made only a Start-menu shortcut: put its new entries on the desktop too, if chosen.
+    if ((DESKTOP_SHORTCUTS)); then
+        local desk e; desk=$(xdg-user-dir DESKTOP 2>/dev/null || echo "${HOME}/Desktop"); mkdir -p "${desk}"
+        for e in "${APPS}"/rok-windows/*.desktop; do
+            [[ -e "${e}" ]] || continue
+            grep -qxF "$(basename "${e}")" <<<"${before}" || install -m 0755 "${e}" "${desk}/$(basename "${e}")"
+        done
+    fi
+    rm -f "${file}"
+    set_state "${id}" "done"
+    notify "${NAME[${id}]} is ready" "Open it from the Start menu and sign in."
+}
+
+# Claude: Anthropic's Claude Desktop (official Linux beta, made for Ubuntu/Debian: installed from
+# Anthropic's signed apt repository inside the Ubuntu app box "rok-ubuntu", which rok-install also
+# uses) and Claude Code (official installer, per user, self-updating). Meta+C / the Copilot key
+# open Claude (rok-claude-open). Box apps are updated weekly by rok-boxes-update.timer.
+CLAUDE_KEY_FPR=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
+install_claude() {
+    local box=rok-ubuntu ok=1 entry
+    set_state claude "installing 1"
+    export PATH="${HOME}/.local/bin:${PATH}"
+    if ! command -v claude >/dev/null 2>&1; then
+        curl -fsSL https://claude.ai/install.sh | bash >> "${LOG}" 2>&1 || ok=0
+    fi
+    set_state claude "installing 2"
+    if ! podman container exists "${box}"; then
+        distrobox create --yes --no-entry --name "${box}" --image quay.io/toolbx/ubuntu-toolbox:24.04 >> "${LOG}" 2>&1 \
+            || { set_state claude failed; return; }
+    fi
+    # The repository key is checked against the fingerprint Anthropic publishes before it is trusted.
+    distrobox enter "${box}" -- bash -lc '
+        set -e
+        K=/usr/share/keyrings/claude-desktop-archive-keyring.asc
+        sudo curl -fsSLo "$K" https://downloads.claude.ai/claude-desktop/key.asc
+        gpg --show-keys --with-colons "$K" | grep -q "^fpr:::::::::'"${CLAUDE_KEY_FPR}"':" || { sudo rm -f "$K"; echo "claude key fingerprint mismatch"; exit 1; }
+        echo "deb [arch=amd64,arm64 signed-by=$K] https://downloads.claude.ai/claude-desktop/apt/stable stable main" | sudo tee /etc/apt/sources.list.d/claude-desktop.list >/dev/null
+        sudo apt-get update
+        sudo DEBIAN_FRONTEND=noninteractive apt-get -y install --no-install-recommends claude-desktop gnome-keyring-
+    ' >> "${LOG}" 2>&1 || { set_state claude failed; return; }
+    set_state claude "installing 3"
+    entry=$(distrobox enter "${box}" -- bash -lc 'dpkg -L claude-desktop | grep -m1 "^/usr/share/applications/.*\.desktop$"' 2>/dev/null | tr -d '\r')
+    if [[ -n "${entry}" ]]; then
+        distrobox enter "${box}" -- distrobox-export --app "${entry}" >> "${LOG}" 2>&1
+        local exported="${APPS}/${box}-$(basename "${entry}")"
+        [[ -f "${exported}" ]] && sed -i "s/ (on ${box})//" "${exported}"
+        # Recorded like any rok-install package: "Install a Program" / rok-install --remove can remove it.
+        mkdir -p "${HOME}/.local/share/rok/linux-apps"
+        printf '{"id": "deb-claude-desktop", "kind": "deb", "package": "claude-desktop", "name": "Claude", "box": "%s", "menu": ["%s"], "desktop": []}\n' \
+            "${box}" "${exported}" > "${HOME}/.local/share/rok/linux-apps/deb-claude-desktop.json"
+        if ((DESKTOP_SHORTCUTS)) && [[ -f "${exported}" ]]; then
+            local desk; desk=$(xdg-user-dir DESKTOP 2>/dev/null || echo "${HOME}/Desktop"); mkdir -p "${desk}"
+            install -m 0755 "${exported}" "${desk}/$(basename "${exported}")"
+        fi
+    else
+        ok=0
+    fi
+    # Meta+C (and the Copilot key on new laptops) open Claude; active from the next sign-in.
+    kwriteconfig6 --file kglobalshortcutsrc --group services --group org.rokos.Claude.desktop \
+        --key _launch "Meta+C	Meta+Shift+F23" >> "${LOG}" 2>&1
+    if ((ok)); then
+        set_state claude "done"
+        notify "Claude is ready" "Open Claude or Claude Code from the Start menu. Windows key + C opens Claude (after the next sign-in)."
+    else
+        set_state claude failed
+    fi
+}
+
+DEFAULT_BROWSER=""
+set_default_browser() { # the chosen default, once its app is there
+    local id=${DEFAULT_BROWSER} file
+    [[ -n "${id}" ]] || return 0
+    file=${DESKTOP_ID[${id}]:-}
+    [[ -n "${file}" ]] || return 0
+    flatpak info "${FLATPAK[${id}]}" >/dev/null 2>&1 || return 0
+    xdg-settings set default-web-browser "${file}" >> "${LOG}" 2>&1         || xdg-mime default "${file}" x-scheme-handler/http x-scheme-handler/https text/html >> "${LOG}" 2>&1
+}
+
+install_one() {
+    local id=$1 ref
+    set_state "${id}" installing
+    case "${id}" in
+        steam)
+            # Steam Play (Proton) on before the first start, so Windows games have an Install button.
+            /usr/libexec/rok/rok-steam-setup --no-watch >> "${LOG}" 2>&1
+            steam_menu show; finish_app steam; set_state "${id}" "done" ;;
+        gog)
+            # GOG is ROK OS's own window (rok-gog): sign in, install, play; nothing to download now.
+            store_menu org.rokos.GOG.desktop; finish_app gog; set_state "${id}" "done" ;;
+        epic)
+            # Epic is ROK OS's own window too (rok-epic, legendary): sign in, install, play.
+            store_menu org.rokos.Epic.desktop; finish_app epic; set_state "${id}" "done" ;;
+        rdp)
+            # KRDC, in the image: shown in Start as "Remote Desktop Connection" (the Windows name).
+            builtin_menu org.kde.krdc.desktop "Remote Desktop Connection" \
+                "Connect to a Windows PC or server (RDP) or a VNC desktop"
+            finish_app rdp; set_state "${id}" "done" ;;
+        fortivpn|openvpn|unifivpn)
+            # VPNs are built in (NetworkManager: Fortinet SSL VPN through OpenConnect, OpenVPN, WireGuard,
+            # L2TP): Start gets "VPN connections" and "Add a VPN" (imports .ovpn / WireGuard files).
+            builtin_menu org.rokos.Vpn.desktop; builtin_menu org.rokos.VpnImport.desktop
+            finish_app "${id}"; set_state "${id}" "done" ;;
+        unifi)
+            # Ubiquiti's official Linux app, downloaded from Ubiquiti and checked against their SHA-256,
+            # layered onto the system by the root helper (administrator password through pkexec).
+            set_state unifi "installing 1"
+            local res
+            res=$(pkexec /usr/libexec/rok/rok-unifi-endpoint install 2>>"${LOG}") || true
+            echo "${res}" >> "${LOG}"
+            case "${res}" in
+                *result=ready*)   systemctl --user daemon-reload; systemctl --user start UniFi-Endpoint-Daemon.socket
+                                  finish_app unifi; set_state unifi "done"
+                                  notify "UniFi Endpoint is ready" "Open it from the Start menu and sign in with your UniFi account." ;;
+                *result=restart*) set_state unifi "done"
+                                  notify "UniFi Endpoint is installed" "Restart the PC to finish; then open it from the Start menu." ;;
+                *checksum-mismatch*) set_state unifi failed
+                                  notify "UniFi Endpoint was not installed" "The download did not match Ubiquiti's checksum, so it was not installed." ;;
+                *)                set_state unifi failed ;;
+            esac ;;
+        m365|whatsapp|teams)
+            web_shortcut "${id}"; finish_app "${id}"; set_state "${id}" "done" ;;
+        ubisoft|ea|battlenet)
+            install_windows_store "${id}" ;;
+        claude)
+            install_claude ;;
+        *)
+            ref=${FLATPAK[${id}]:-}
+            if [[ -z "${ref}" ]]; then echo "unknown app id: ${id}" >> "${LOG}"; set_state "${id}" failed; return; fi
+            if flatpak info "${ref}" >/dev/null 2>&1; then finish_app "${id}"; set_state "${id}" "done"; return; fi
+            flathub
+            # flatpak prints one "Installing <ref>" line per part (runtime, drivers, app): show the count.
+            local part=0 line
+            while IFS= read -r line; do
+                echo "${line}" >> "${LOG}"
+                if [[ "${line}" == Installing* ]]; then part=$((part + 1)); set_state "${id}" "installing ${part}"; fi
+            done < <(flatpak install --user --noninteractive -y flathub "${ref}" 2>&1; echo "ROK-EXIT $?")
+            if grep -q "^ROK-EXIT 0$" <(tail -n 1 "${LOG}"); then
+                finish_app "${id}"
+                set_state "${id}" "done"
+                notify "${NAME[${id}]} is ready" "Open it from the Start menu."
+            else
+                set_state "${id}" failed
+            fi ;;
+    esac
+}
+
+main() {
+    echo "=== $(date -Is) $*" >> "${LOG}"
+    while [[ "${1:-}" == --* ]]; do
+        case "$1" in
+            --no-steam) steam_menu hide ;;
+            --firefox)  firefox_menu "${2:-show}"; shift ;;
+            --desktop)  DESKTOP_SHORTCUTS=1 ;;
+            --default-browser) DEFAULT_BROWSER=${2:-}; shift ;;
+        esac
+        shift
+    done
+    local id failed=()
+    for id in "$@"; do set_state "${id}" waiting; done
+    local names=() n
+    for id in "$@"; do [[ "${id}" == steam ]] || names+=("${NAME[${id}]:-${id}}"); done
+    if ((${#names[@]})); then
+        n=$(IFS=,; echo "${names[*]}"); n=${n//,/, }
+        notify "Installing your apps" "${n}. You can keep using your PC; a message tells you when each one is ready."
+    fi
+    for id in "$@"; do
+        install_one "${id}"
+        grep -q "^${id}	failed" "${STATUS}" && failed+=("${NAME[${id}]:-${id}}")
+    done
+    set_default_browser
+    # PDF files open in Okular when chosen (otherwise in the browser, as before).
+    if flatpak info org.kde.okular >/dev/null 2>&1; then
+        xdg-mime default org.kde.okular.desktop application/pdf >> "${LOG}" 2>&1
+    fi
+    if ((${#failed[@]})); then
+        notify "Some apps were not installed" "$(IFS=,; echo "${failed[*]}"). Check the internet connection, then open Welcome from the Start menu to try again."
+    fi
+}
+
+main "$@"

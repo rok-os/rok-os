@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# rok-winenv — the "Windows Environment" (level 2 compatibility): a real Windows in a small virtual
+# machine, for programs that do not work with Wine (accounting apps, e-signature tokens, ANAF PDFs
+# in Adobe Reader). Its programs open as normal windows on the ROK desktop (RDP RemoteApp).
+#
+# Built on dockur/windows (MIT, github.com/dockur/windows): a container with QEMU/KVM that downloads
+# Windows from Microsoft on the user's PC and installs it unattended. Runs rootless in the user's
+# podman. Nothing from Microsoft is in the ROK image; the user brings their own licence.
+# FreeRDP 3 (Apache-2.0, in Bazzite) shows the programs.
+#
+# Security:
+#  - RDP and the setup viewer listen on 127.0.0.1 only (never on the network);
+#  - a random password per user (file 0600), passed to FreeRDP via the environment, not argv;
+#  - Windows sees only Documents, Downloads and Desktop (same allow-list idea as rok-run);
+#  - Windows Defender stays on; USB devices are passed only if listed (rok-winenv usb add).
+#
+# Usage: rok-winenv setup [--edition 11|11l] [--ram 4G] [--cpus 2] [--disk 64G] [--key KEY]
+#        rok-winenv status|start|stop|desktop|app <C:\path\program.exe> [name]|sync-apps|
+#                   idle-check|usb list|usb add <vendor:product>|usb remove <vendor:product>|remove
+set -uo pipefail
+
+IMAGE=docker.io/dockurr/windows:6.06   # pinned; bumped with ROK OS updates after testing
+CT=rok-windows
+DIR=${XDG_DATA_HOME:-${HOME}/.local/share}/rok/winenv
+CONF=${DIR}/config          # KEY=VALUE lines, 0600 (contains the Windows password)
+APPS_DIR=${XDG_DATA_HOME:-${HOME}/.local/share}/applications/rok-winenv
+ICONS=${DIR}/icons
+EXCHANGE=${DIR}/exchange    # \\host.lan\Data\.rok inside Windows: app list + icons written by Windows
+IDLE_MIN=${ROK_WINENV_IDLE_MIN:-15}
+TITLE="Windows Environment"
+
+say() {
+    echo "rok-winenv: $*" >&2
+    command -v notify-send >/dev/null && notify-send --app-name="${TITLE}" --icon=computer "${TITLE}" "$*" 2>/dev/null || true
+}
+die() { say "$*"; exit 1; }
+
+cfg() { [[ -f "${CONF}" ]] && sed -n "s/^$1=//p" "${CONF}" | tail -1; }
+set_cfg() {
+    touch "${CONF}"; chmod 600 "${CONF}"
+    sed -i "/^$1=/d" "${CONF}"; printf '%s=%s\n' "$1" "$2" >>"${CONF}"
+}
+
+state() {
+    [[ -f "${CONF}" ]] || { echo not-set-up; return; }
+    local s
+    s=$(podman container inspect -f '{{.State.Status}}' "${CT}" 2>/dev/null) || { echo stopped; return; }
+    if [[ "${s}" == running ]]; then
+        [[ -f "${DIR}/installed" ]] && { echo running; return; }
+        # dockur prints this once Windows is installed and has started.
+        if podman logs "${CT}" 2>&1 | grep -q 'Windows started succesfully\|Windows started successfully'; then
+            touch "${DIR}/installed"; echo running
+        else
+            echo installing
+        fi
+    else
+        echo stopped
+    fi
+}
+
+progress() {   # last meaningful line of the installer log (for the window)
+    podman logs --tail 40 "${CT}" 2>&1 | tr '\r' '\n' | grep -v '^\s*$' | tail -1 | cut -c1-160
+}
+
+check_host() {
+    [[ -e /dev/kvm ]] || die "Virtualisation is off on this PC. Turn on \"SVM\" (AMD) or \"Intel VT-x\" in the BIOS/UEFI settings, then try again."
+    [[ -r /dev/kvm && -w /dev/kvm ]] || die "This user cannot use virtualisation (/dev/kvm)."
+    local free_gb
+    free_gb=$(df -BG --output=avail "${HOME}" | tail -1 | tr -dc 0-9)
+    (( free_gb >= 45 )) || die "The Windows Environment needs about 45 GB of free disk space (${free_gb} GB free)."
+}
+
+write_oem() {   # runs once inside Windows at the end of setup (dockur copies /oem to C:\OEM)
+    mkdir -p "${DIR}/oem"
+    cat >"${DIR}/oem/install.bat" <<'EOF'
+@echo off
+rem ROK OS Windows Environment: final setup step (runs once, as administrator).
+rem Allow RemoteApp, so single programs can open as windows on the ROK desktop.
+reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Terminal Server\TSAppAllowList" /v fDisabledAllowList /t REG_DWORD /d 1 /f
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" /v fAllowUnlistedRemotePrograms /t REG_DWORD /d 1 /f
+rem Do not sleep: ROK OS stops the whole machine when it is idle instead.
+powercfg /change standby-timeout-ac 0
+powercfg /change hibernate-timeout-ac 0
+powercfg /change monitor-timeout-ac 0
+rem Least diagnostic data the edition allows.
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 0 /f
+rem List the Start-menu programs for ROK OS at every sign-in.
+schtasks /create /tn "ROK OS app list" /tr "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\OEM\rok-apps.ps1" /sc onlogon /rl highest /f
+EOF
+    cat >"${DIR}/oem/rok-apps.ps1" <<'EOF'
+# ROK OS Windows Environment: writes the Start-menu programs (name, target, icon) to the shared
+# folder, so ROK OS can show them in its own Start menu. Runs at sign-in.
+Add-Type -AssemblyName System.Drawing
+$out = "\\host.lan\Data\.rok"
+New-Item -ItemType Directory -Force "$out\icons" | Out-Null
+$shell = New-Object -ComObject WScript.Shell
+$skip = 'uninstall|readme|help|website|license|documentation|release notes'
+$rows = @()
+$dirs = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs")
+Get-ChildItem -Path $dirs -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object {
+    $name = $_.BaseName
+    if ($name -match $skip) { return }
+    $t = $shell.CreateShortcut($_.FullName).TargetPath
+    if (-not $t -or -not $t.ToLower().EndsWith('.exe') -or -not (Test-Path $t)) { return }
+    $id = ([BitConverter]::ToString([Security.Cryptography.MD5]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($t)))).Replace('-', '').Substring(0, 12).ToLower()
+    try { [System.Drawing.Icon]::ExtractAssociatedIcon($t).ToBitmap().Save("$out\icons\$id.png", [System.Drawing.Imaging.ImageFormat]::Png) } catch {}
+    $rows += "$id`t$name`t$t"
+}
+$rows | Sort-Object -Unique | Set-Content -Encoding UTF8 "$out\apps.tsv"
+EOF
+}
+
+usb_args() {   # QEMU arguments for the USB devices the user listed (e-signature tokens, dongles)
+    local a="" d
+    for d in $(cfg USB | tr ',' ' '); do
+        a+=" -device usb-host,vendorid=0x${d%%:*},productid=0x${d##*:}"
+    done
+    echo "${a# }"
+}
+
+run_container() {
+    local key ram cpus disk edition pw
+    edition=$(cfg EDITION); ram=$(cfg RAM); cpus=$(cfg CPUS); disk=$(cfg DISK); pw=$(cfg PASSWORD); key=$(cfg KEY)
+    mkdir -p "${DIR}/storage" "${EXCHANGE}" "${HOME}/Documents" "${HOME}/Downloads" "${HOME}/Desktop"
+    podman rm -f "${CT}" >/dev/null 2>&1
+    local extra=()
+    [[ -n "$(cfg USB)" ]] && extra+=(--device /dev/bus/usb -e "ARGUMENTS=$(usb_args)")
+    [[ -n "${key}" ]] && extra+=(-e "KEY=${key}")
+    podman run -d --name "${CT}" \
+        --device /dev/kvm --device /dev/net/tun --cap-add NET_ADMIN \
+        -p 127.0.0.1:3389:3389/tcp -p 127.0.0.1:3389:3389/udp -p 127.0.0.1:8006:8006 \
+        -e VERSION="${edition}" -e RAM_SIZE="${ram}" -e CPU_CORES="${cpus}" -e DISK_SIZE="${disk}" \
+        -e USERNAME=rok -e PASSWORD="${pw}" -e LANGUAGE=English -e REGION=en-US -e KEYBOARD=en-US \
+        -e DISPLAY=web -e AUDIO=N -e SHORTCUT=Y \
+        -v "${DIR}/storage:/storage:Z" -v "${DIR}/oem:/oem:Z" \
+        -v "${HOME}/Documents:/shared/Documents" -v "${HOME}/Downloads:/shared/Downloads" \
+        -v "${HOME}/Desktop:/shared/Desktop" -v "${EXCHANGE}:/shared/.rok:Z" \
+        --stop-timeout 120 "${extra[@]}" "${IMAGE}" >/dev/null
+}
+
+wait_ready() {   # up to 4 minutes for Windows to answer on RDP
+    local i
+    for i in $(seq 1 120); do
+        [[ "$(state)" == running ]] && (exec 3<>/dev/tcp/127.0.0.1/3389) 2>/dev/null && return 0
+        sleep 2
+    done
+    return 1
+}
+
+rdp() {   # rdp <freerdp args...>; credentials via the environment, never on the command line
+    local pw; pw=$(cfg PASSWORD)
+    ROK_RDP_ARGS="/v:127.0.0.1:3389 /u:rok /p:${pw} /cert:tofu" \
+        xfreerdp /args-from:env:ROK_RDP_ARGS +clipboard /sound:sys:pulse /dynamic-resolution \
+        /wm-class:rok-winenv -wallpaper "$@" >>"${DIR}/rdp.log" 2>&1
+}
+
+ensure_running() {
+    case "$(state)" in
+        not-set-up) die "The Windows Environment is not set up. Open Windows Environment from the Start menu." ;;
+        installing) die "Windows is still being installed. This takes 20–60 minutes; you get a message when it is ready." ;;
+        stopped) say "Starting Windows…"; podman start "${CT}" >/dev/null 2>&1 || run_container ;;
+    esac
+    wait_ready || die "Windows did not start. Open Windows Environment from the Start menu to see what happened."
+}
+
+sync_apps() {   # Start-menu entries for the Windows programs listed by rok-apps.ps1
+    local tsv=${EXCHANGE}/apps.tsv id name target
+    mkdir -p "${APPS_DIR}" "${ICONS}"
+    rm -f "${APPS_DIR}"/rok-winenv-app-*.desktop
+    [[ -f "${tsv}" ]] || return 0
+    while IFS=$'\t' read -r id name target; do
+        id=${id//[^a-f0-9]/}; [[ -z "${id}" ]] && continue
+        name=${name//$'\r'/}; target=${target//$'\r'/}
+        local icon=computer
+        [[ -f "${EXCHANGE}/icons/${id}.png" ]] && cp -f "${EXCHANGE}/icons/${id}.png" "${ICONS}/${id}.png" && icon=${ICONS}/${id}.png
+        cat >"${APPS_DIR}/rok-winenv-app-${id}.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=${name}
+Comment=Windows program (Windows Environment)
+Exec=/usr/libexec/rok/rok-winenv app "${target//\\/\\\\}" "${name}"
+Icon=${icon}
+Categories=X-ROK-Windows;
+StartupWMClass=rok-winenv
+EOF
+    done < <(sed '1s/^\xEF\xBB\xBF//' "${tsv}")
+    update-desktop-database "${APPS_DIR%/*}" >/dev/null 2>&1 || true
+}
+
+desktop_entry() {   # "Windows desktop" in the Start menu once set up
+    mkdir -p "${APPS_DIR}"
+    cat >"${APPS_DIR}/rok-winenv-desktop.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Windows Desktop
+Comment=The whole Windows desktop of the Windows Environment, in a window
+Exec=/usr/libexec/rok/rok-winenv desktop
+Icon=computer
+Categories=X-ROK-Windows;
+StartupWMClass=rok-winenv
+EOF
+}
+
+cmd=${1:-status}; shift || true
+case "${cmd}" in
+    setup)
+        edition=11 ram=4G cpus=2 disk=64G key=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --edition) edition=$2; shift ;;
+                --ram) ram=$2; shift ;;
+                --cpus) cpus=$2; shift ;;
+                --disk) disk=$2; shift ;;
+                --key) key=$2; shift ;;
+            esac; shift
+        done
+        [[ "${edition}" =~ ^(11|11l|11e|10|10l)$ ]] || die "Unknown Windows edition: ${edition}"
+        [[ -n "${key}" && ! "${key}" =~ ^[A-Za-z0-9]{5}(-[A-Za-z0-9]{5}){4}$ ]] && die "The product key should look like XXXXX-XXXXX-XXXXX-XXXXX-XXXXX."
+        check_host
+        mkdir -p "${DIR}"; chmod 700 "${DIR}"
+        set_cfg EDITION "${edition}"; set_cfg RAM "${ram}"; set_cfg CPUS "${cpus}"; set_cfg DISK "${disk}"
+        [[ -n "${key}" ]] && set_cfg KEY "${key}"
+        [[ -n "$(cfg PASSWORD)" ]] || set_cfg PASSWORD "$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)"
+        write_oem
+        say "Downloading the Windows Environment (about 0.5 GB)…"
+        podman pull -q "${IMAGE}" >/dev/null || die "Could not download the Windows Environment. Check the internet connection."
+        run_container || die "The Windows Environment could not start."
+        desktop_entry
+        systemctl --user enable --now rok-winenv-idle.timer >/dev/null 2>&1 || true
+        say "Windows is being downloaded from Microsoft and installed. This takes 20–60 minutes."
+        ;;
+    status)   echo "$(state)" ;;
+    progress) progress ;;
+    start)    ensure_running; say "Windows is running." ;;
+    stop)
+        if [[ "$(state)" == running ]]; then
+            podman stop -t 120 "${CT}" >/dev/null 2>&1
+            say "Windows Environment stopped. $(cfg RAM | tr -d G) GB of memory is free again."
+        fi ;;
+    desktop)  ensure_running; rdp /t:"Windows Desktop" ;;
+    app)
+        [[ -n "${1:-}" ]] || die "Usage: rok-winenv app <C:\\path\\program.exe> [name]"
+        ensure_running
+        rdp /app:program:"$1",name:"${2:-Windows program}"
+        sync_apps ;;
+    install)   # install <file.exe|.msi>: run a downloaded installer inside Windows, in its own window
+        [[ -f "${1:-}" ]] || die "Usage: rok-winenv install <installer.exe|.msi>"
+        f=$(realpath "$1")
+        # Windows sees Documents, Downloads and Desktop as \\host.lan\Data\<name>; other files are copied
+        # to Downloads first.
+        share=""
+        for s in Downloads Documents Desktop; do
+            [[ "${f}" == "${HOME}/${s}/"* ]] && { share=${s}; rel=${f#"${HOME}/${s}/"}; break; }
+        done
+        if [[ -z "${share}" ]]; then
+            cp -f "${f}" "${HOME}/Downloads/" || die "Could not copy $(basename "${f}") to Downloads."
+            share=Downloads; rel=$(basename "${f}")
+        fi
+        win="\\\\host.lan\\Data\\${share}\\${rel//\//\\}"
+        ensure_running
+        before=$(ls "${APPS_DIR}" 2>/dev/null)
+        case "${f,,}" in
+            *.msi) rdp /app:program:"msiexec.exe",cmd:"/i \"${win}\"",name:"$(basename "${f}")" ;;
+            *)     rdp /app:program:"${win}",name:"$(basename "${f}")" ;;
+        esac
+        # Windows lists its programs at sign-in; list them again now so the new one shows up.
+        rdp /app:program:"powershell.exe",cmd:"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\\OEM\\rok-apps.ps1",name:"Updating the program list"
+        sync_apps
+        # New programs also get a desktop icon, as on Windows.
+        desk=$(xdg-user-dir DESKTOP 2>/dev/null || echo "${HOME}/Desktop"); mkdir -p "${desk}"
+        while IFS= read -r e; do
+            [[ "${e}" == rok-winenv-app-*.desktop ]] && install -m 0755 "${APPS_DIR}/${e}" "${desk}/${e}"
+        done < <(comm -13 <(echo "${before}" | sort) <(ls "${APPS_DIR}" 2>/dev/null | sort))
+        ;;
+    sync-apps) sync_apps ;;
+    idle-check)   # user timer: stop Windows after IDLE_MIN minutes without any open window
+        [[ "$(state)" == running ]] || exit 0
+        if pgrep -u "$(id -u)" -f 'xfreerdp.*rok-winenv' >/dev/null; then
+            rm -f "${DIR}/idle-since"
+        elif [[ ! -f "${DIR}/idle-since" ]]; then
+            touch "${DIR}/idle-since"
+        elif [[ -n "$(find "${DIR}/idle-since" -mmin +"${IDLE_MIN}")" ]]; then
+            rm -f "${DIR}/idle-since"; exec "$0" stop
+        fi ;;
+    usb)
+        sub=${1:-list}; dev=${2:-}
+        case "${sub}" in
+            list) cfg USB | tr ',' '\n' | grep . ;;
+            add|remove)
+                [[ "${dev}" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]] || die "Give the device as vendor:product, for example 0529:0620 (see lsusb)."
+                list=$(cfg USB | tr ',' '\n' | grep -v -i "^${dev}$" | grep .)
+                [[ "${sub}" == add ]] && list=$(printf '%s\n%s\n' "${list}" "${dev,,}" | grep . | sort -u)
+                set_cfg USB "$(echo "${list}" | paste -sd, -)"
+                say "USB devices changed. They apply the next time Windows starts." ;;
+        esac ;;
+    remove)   # deletes Windows and everything inside it (the window asks first)
+        podman rm -f "${CT}" >/dev/null 2>&1
+        podman unshare rm -rf "${DIR}" 2>/dev/null || rm -rf "${DIR}"
+        rm -rf "${APPS_DIR}"
+        systemctl --user disable --now rok-winenv-idle.timer >/dev/null 2>&1 || true
+        say "The Windows Environment was removed." ;;
+    *) die "Unknown command: ${cmd}" ;;
+esac

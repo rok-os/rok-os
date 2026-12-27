@@ -1,0 +1,33 @@
+# ROK OS desktop defaults (overrides Bazzite's steamdeck-kde-presets-desktop /etc/xdg/kdeglobals).
+# Users can change all of this in System Settings; these are only the defaults.
+[KDE]
+LookAndFeelPackage=org.rokos.desktop
+widgetStyle=kvantum
+SingleClick=false
+
+[KDE Control Module Restrictions][$i]
+# Kept from Bazzite: updates come from the image, not from Discover.
+kcm_updates=false
+
+[General]
+ColorScheme=ROKDark
+font=Inter,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1
+menuFont=Inter,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1
+toolBarFont=Inter,9,-1,5,400,0,0,0,0,0,0,0,0,0,0,1
+smallestReadableFont=Inter,8,-1,5,400,0,0,0,0,0,0,0,0,0,0,1
+fixed=Fira Code,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1
+TerminalApplication=konsole
+TerminalService=org.kde.konsole.desktop
+
+[WM]
+activeFont=Inter,10,-1,5,600,0,0,0,0,0,0,0,0,0,0,1
+
+[Icons]
+Theme=Papirus-Dark
+
+[Desktop Entry]
+DefaultProfile=ROK.profile
+
+[Sounds]
+# ROK sound theme (artwork/sounds.py): soft glass tones; anything missing comes from Ocean.
+Theme=rok

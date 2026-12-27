@@ -1,0 +1,7 @@
+# ROK OS lock screen (overrides Bazzite's convergence wallpaper).
+[Greeter]
+WallpaperPlugin=org.kde.image
+
+[Greeter][Wallpaper][org.kde.image][General]
+Image=file:///usr/share/wallpapers/ROK/contents/images_dark/3840x2160.jpg
+PreviewImage=file:///usr/share/wallpapers/ROK/contents/images_dark/3840x2160.jpg

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# rok-gpo-network — the company Wi-Fi / wired 802.1X connections from Group Policy ("ROK OS >
+# Network"), for the signed-in domain user: PEAP with MSCHAPv2 and the user's domain name, the
+# RADIUS server checked by its CA certificate and name (never sends the password elsewhere).
+# NetworkManager asks for the password once (Plasma's network applet) and keeps it in KWallet.
+# Runs at sign-in and when /var/lib/rok/gpo/network.json changes; removes them when it goes away.
+set -uo pipefail
+CONF=/var/lib/rok/gpo/network.json
+WIFI="Company Wi-Fi"; WIRED="Company network (802.1X)"
+mine() { nmcli -g connection.permissions connection show "$1" 2>/dev/null | grep -q "user:${USER}"; }
+drop() { mine "$1" && nmcli connection delete "$1" >/dev/null 2>&1; return 0; }
+# Only for domain accounts (local accounts, root and service users have no domain password).
+local_user=0; grep -q "^${USER}:" /etc/passwd && local_user=1
+if [[ ! -s "${CONF}" || ${local_user} == 1 ]]; then drop "${WIFI}"; drop "${WIRED}"; exit 0; fi
+read -r ssid wired server ca < <(python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))
+print(c.get("ssid") or "-", "1" if c.get("wired") else "0", c["server"], c["ca"])' "${CONF}") || exit 0
+common=(802-1x.eap peap 802-1x.phase2-auth mschapv2 802-1x.identity "${USER}"
+        802-1x.ca-cert "${ca}" 802-1x.domain-suffix-match "${server}" 802-1x.password-flags 1
+        connection.permissions "user:${USER}")
+if [[ "${ssid}" != - ]]; then
+    drop "${WIFI}"
+    nmcli connection add type wifi con-name "${WIFI}" ifname '*' ssid "${ssid}" \
+        wifi-sec.key-mgmt wpa-eap "${common[@]}" >/dev/null
+else drop "${WIFI}"; fi
+if [[ "${wired}" == 1 ]]; then
+    drop "${WIRED}"
+    nmcli connection add type ethernet con-name "${WIRED}" ifname '*' "${common[@]}" >/dev/null
+else drop "${WIRED}"; fi
+exit 0

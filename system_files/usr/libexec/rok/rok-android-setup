@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# rok-android-setup — root helper for Android apps (Waydroid).
+#   --init-only  first boot (rok-android-init.service): `waydroid init` from the images built into
+#                the OS (/usr/share/waydroid-extra/images), no download, no prompt.
+#   (no option)  through pkexec from rok-apk: init if still needed, then start the container.
+# Same steps as Bazzite's `ujust configure-waydroid init`.
+set -euo pipefail
+
+if [[ ! -f /var/lib/waydroid/waydroid.cfg ]]; then
+    if [[ -f /usr/share/waydroid-extra/images/system.img ]]; then
+        waydroid init
+    else
+        waydroid init -c 'https://ota.waydro.id/system' -v 'https://ota.waydro.id/vendor'
+    fi
+    # Android apps open as normal windows (not one full Android screen). Must be in the config
+    # before the first session; `waydroid prop set` only applies from the next session.
+    if ! grep -q '^persist.waydroid.multi_windows' /var/lib/waydroid/waydroid.cfg; then
+        sed -i '/^\[properties\]/a persist.waydroid.multi_windows = true' /var/lib/waydroid/waydroid.cfg
+    fi
+    waydroid upgrade --offline
+    restorecon -R /var/lib/waydroid || true
+    if command -v waydroid-nvidia-setup >/dev/null 2>&1; then
+        # NVIDIA images: graphics stack for the container (needs it stopped).
+        systemctl stop waydroid-container.service 2>/dev/null || true
+        waydroid-nvidia-setup
+    fi
+fi
+[[ "${1:-}" == "--init-only" ]] && exit 0
+systemctl start waydroid-container.service

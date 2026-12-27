@@ -1,0 +1,675 @@
+#!/usr/bin/env bash
+# rok-run — open a Windows program (.exe, .msi, .bat, .lnk) on ROK OS.
+#
+# Uses umu-launcher (Proton outside Steam, already in Bazzite) with one shared Windows prefix.
+# Proton (GE-Proton) and the Steam runtime are downloaded on the user's machine the first time;
+# nothing from Microsoft is shipped in the image. After a program exits, new Start-menu / desktop
+# shortcuts it created inside Windows become normal Start-menu entries.
+#
+# Usage: rok-run <file> [args...]      rok-run --help
+set -uo pipefail
+
+APP="Windows Program"
+PREFIX="${ROK_WINEPREFIX:-${HOME}/.local/share/rok/windows}"
+# Games get their own Windows folder and run with Proton (DXVK/VKD3D: DirectX on the GPU through
+# Vulkan). Programs stay on Fedora's Wine in PREFIX. The two are never mixed: Proton upgrades a
+# folder to its own Wine version.
+GAMES_PREFIX="${ROK_GAMES_PREFIX:-${HOME}/.local/share/rok/games}"
+STATE="${XDG_STATE_HOME:-${HOME}/.local/state}/rok"
+LOG="${STATE}/rok-run.log"
+MENU_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/applications/rok-windows"
+ICON_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/icons/hicolor/256x256/apps"
+ROK_WINE_THEME=/usr/share/rok/wine/rok-dark.reg
+
+usage() {
+    cat <<'EOF'
+rok-run — open a Windows program on ROK OS
+
+  rok-run setup.exe          run a program or installer
+  rok-run package.msi        install an MSI package
+  rok-run script.bat         run a batch file
+  rok-run shortcut.lnk       open a Windows shortcut
+
+Programs share one Windows folder: ~/.local/share/rok/windows (drive C: is drive_c inside it).
+Set ROK_WINEPREFIX to use another folder, ROK_PROTON to pick a Proton build (default GE-Proton).
+
+Programs run in a sandbox: they see only the Windows folder and Documents, Downloads, Desktop,
+Pictures, Music, Videos and Games. To give them another folder, add its path as a line in
+~/.config/rok/windows-folders. ROK_WINDOWS_SANDBOX=off turns the sandbox off (troubleshooting).
+Log: ~/.local/state/rok/rok-run.log
+EOF
+}
+
+say() { # say <message> — desktop notification when possible, always stderr
+    echo "rok-run: $*" >&2
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send --app-name="${APP}" --icon=application-x-ms-dos-executable "${APP}" "$*" 2>/dev/null || true
+    fi
+}
+
+fail() { # fail <message> — dialog for desktop users, exit 1
+    echo "rok-run: $*" >&2
+    if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] && command -v kdialog >/dev/null 2>&1; then
+        kdialog --title "${APP}" --error "$*" 2>/dev/null || true
+    fi
+    exit 1
+}
+
+# ---------- sandbox ----------
+# Windows programs run in a bubblewrap sandbox (allow-list): they see the Windows folder, Proton,
+# and the user folders people keep their files in (Documents, Downloads, Desktop, Pictures, Music,
+# Videos, Games), plus any folder listed in ~/.config/rok/windows-folders (one path per line; the
+# sandbox cannot see or change that file). Everything else in Home is hidden: browser profiles,
+# passwords and keyrings, ~/.ssh, ~/.config, other apps' data, the restore points (/var/home/.snapshots)
+# and the same disk seen through /sysroot. Also:
+#  - own process namespace: cannot see or ptrace your other programs (Fedora allows ptrace by default);
+#  - session D-Bus only through xdg-dbus-proxy (notifications, keep-screen-on): the raw bus would let
+#    a program start anything outside the sandbox (systemd --user);
+#  - runtime folder: only display, sound and X11 auth sockets (no ssh-agent, no keyring);
+#  - own /tmp (with the X11 socket), new terminal session (no keystroke injection).
+# ROK_WINDOWS_SANDBOX=off runs without it (troubleshooting).
+SANDBOX_FOLDERS="${XDG_CONFIG_HOME:-${HOME}/.config}/rok/windows-folders"
+WIN_CACHE="${XDG_DATA_HOME:-${HOME}/.local/share}/rok/windows-cache"
+PROXY_PID=""
+
+sandbox_stop() { [[ -n "${PROXY_PID}" ]] && kill "${PROXY_PID}" 2>/dev/null; PROXY_PID=""; }
+trap sandbox_stop EXIT
+
+sandbox_dirs() { # the Home folders the sandbox shows, one real path per line
+    local d dirs=()
+    for d in DOCUMENTS DOWNLOAD DESKTOP PICTURES MUSIC VIDEOS; do
+        dirs+=("$(xdg-user-dir "${d}" 2>/dev/null)")
+    done
+    dirs+=("${HOME}/Games")
+    if [[ -f "${SANDBOX_FOLDERS}" ]]; then
+        while IFS= read -r d; do [[ -n "${d}" && "${d}" != \#* ]] && dirs+=("${d/#\~/${HOME}}"); done < "${SANDBOX_FOLDERS}"
+    fi
+    for d in "${dirs[@]}"; do
+        d=$(realpath -m "${d}")
+        # Never the whole Home (xdg-user-dir falls back to it) or anything around it.
+        if [[ -d "${d}" && "${d}" != "${HOME}" && "${HOME}/" != "${d}/"* ]]; then echo "${d}"; fi
+    done
+}
+
+# ---------- Windows session (Fedora Wine runtime) ----------
+# One sandbox per user runs every Windows program, so there is one Wine server for the Windows folder.
+# Two servers on one folder (one per sandbox, each with its own PID namespace and /tmp) would overwrite
+# each other's registry changes. The first program starts the session; later ones join it through a
+# FIFO in the Windows folder (the only folder both sides see). The session ends 30 s after the last
+# Windows program closes. Requests: <dir>/req.<id>.args (cwd + argv, NUL-separated) → exit code
+# written to the FIFO <dir>/req.<id>.rc.
+SESSION_DIR="${PREFIX}/.rok-session"
+
+session_alive() { local p; p=$(cat "${SESSION_DIR}/pid" 2>/dev/null) && [[ -n "${p}" ]] && kill -0 "${p}" 2>/dev/null; }
+
+session_serve() { # runs INSIDE the sandbox: start the Wine server, run requests until idle
+    local dir=$1 id
+    /usr/bin/wineserver -p30
+    exec 3<>"${dir}/in"
+    while :; do
+        if IFS= read -r -t 5 id <&3; then
+            (
+                mapfile -d '' -t req < "${dir}/req.${id}.args"
+                cd "${req[0]}" 2>/dev/null || cd /
+                /usr/bin/wine "${req[@]:1}"
+                # Read-write open never blocks: if the waiting rok-run is gone, the code is dropped
+                # instead of keeping the session alive forever.
+                echo "$?" 1<>"${dir}/req.${id}.rc"
+            ) &
+            continue
+        fi
+        # Idle: no request for 5 s. End only when no Windows program and no request is left.
+        jobs -rp | grep -q . && continue
+        pgrep -x wineserver >/dev/null && continue
+        exec 4>"${dir}/lock"; flock 4
+        if IFS= read -r -t 0.2 id <&3; then flock -u 4; printf '%s\n' "${id}" >&3; continue; fi
+        rm -f "${dir}/pid"; flock -u 4
+        exit 0
+    done
+}
+
+win_session() { # win_session <wine args...> — run in the shared session; returns the program's exit code
+    mkdir -p "${SESSION_DIR}"
+    local id rc
+    id="$$-${RANDOM}${RANDOM}"
+    printf '%s\0' "${PWD}" "$@" > "${SESSION_DIR}/req.${id}.args"
+    mkfifo "${SESSION_DIR}/req.${id}.rc"
+    (
+        flock 9
+        if ! session_alive; then
+            rm -f "${SESSION_DIR}/in"; mkfifo "${SESSION_DIR}/in"
+            # 9>&-: the session must not inherit the lock, or it would hold it for its whole life
+            # and every later program would wait for it forever.
+            setsid -f "$0" --session-start </dev/null >>"${LOG}" 2>&1 9>&-
+            for _ in $(seq 1 100); do session_alive && break; sleep 0.1; done
+        fi
+        timeout 30 bash -c 'printf "%s\n" "$1" > "$2"' _ "${id}" "${SESSION_DIR}/in"
+    ) 9>"${SESSION_DIR}/lock" || { rm -f "${SESSION_DIR}/req.${id}".*; return 1; }
+    # The program may run for hours: wait for its exit code, but give up if the session dies.
+    rc=""
+    exec 8<>"${SESSION_DIR}/req.${id}.rc"
+    until IFS= read -r -t 5 rc <&8; do session_alive || { rc=1; break; }; done
+    exec 8<&-
+    rm -f "${SESSION_DIR}/req.${id}".*
+    return "${rc:-1}"
+}
+
+in_session_view() { # in_session_view <dir> — true when the session sandbox shows that folder
+    local d=$1 s
+    [[ "${d}/" != "$(realpath -m "${HOME}")/"* ]] && return 0     # outside Home: always shown
+    [[ "${d}/" == "$(realpath -m -- "${PREFIX}")/"* ]] && return 0
+    while IFS= read -r s; do [[ "${d}/" == "${s}/"* ]] && return 0; done < <(sandbox_dirs)
+    return 1
+}
+
+# ---------- known installers ----------
+# Some Windows installers have a better home on ROK OS: the native app (updates itself) or the Windows
+# Environment (programs Wine cannot install). Ask once, before anything runs. Not for scripted runs
+# (ROK_RUN_RC, company policies) or without a desktop.
+KNOWN=/usr/share/rok/compat/known-installers.tsv
+
+offer_better() { # offer_better <file> — returns 0 to continue with Wine; exits when handled elsewhere
+    local file=$1 base pat action value name reason ans
+    [[ -f "${KNOWN}" && -z "${ROK_RUN_RC:-}" && "${ROK_COMPAT_ASK:-1}" != 0 ]] || return 0
+    [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] && command -v kdialog >/dev/null 2>&1 || return 0
+    [[ "${file}" == "$(realpath -m -- "${PREFIX}")/"* ]] && return 0          # an installed program, not an installer
+    local declined="${STATE}/compat-declined"
+    base=$(basename "${file}"); base=${base,,}
+    while IFS=$'\t' read -r pat action value name reason; do
+        [[ -z "${pat}" || "${pat}" == \#* ]] && continue
+        # shellcheck disable=SC2053  # the pattern is a glob on purpose
+        [[ "${base}" == ${pat} ]] || continue
+        grep -qxF "${name}" "${declined}" 2>/dev/null && return 0     # the user chose Windows before
+        case "${action}" in
+            app)
+                kdialog --title "${name}" --yesnocancel "${reason}<br><br>Install ${name} from Software? (recommended)" \
+                    --yes-label "Install from Software" --no-label "Use the Windows version" --cancel-label "Cancel" 2>/dev/null
+                ans=$?
+                case ${ans} in
+                    0) xdg-open "appstream://${value}" >/dev/null 2>&1 & disown; exit 0 ;;
+                    1) echo "${name}" >> "${declined}"; return 0 ;;
+                    *) exit 0 ;;
+                esac ;;
+            winenv)
+                kdialog --title "${name}" --yesnocancel "${reason}<br><br>${name} runs in the <b>Windows Environment</b>: a real Windows in the background, with your own licence. Its windows open like normal windows and it gets an icon on your desktop." \
+                    --yes-label "Install in Windows Environment" --no-label "Try it here anyway" --cancel-label "Cancel" 2>/dev/null
+                ans=$?
+                case ${ans} in
+                    0)
+                        if [[ "$(/usr/libexec/rok/rok-winenv status 2>/dev/null)" == not-set-up ]]; then
+                            kdialog --title "${name}" --msgbox "First set up the Windows Environment (one time, about 30 minutes). Then double-click the installer again." 2>/dev/null
+                            setsid -f rok-windows-env >/dev/null 2>&1
+                        else
+                            setsid -f /usr/libexec/rok/rok-winenv install "${file}" >/dev/null 2>&1
+                        fi
+                        exit 0 ;;
+                    1) echo "${name}" >> "${declined}"; return 0 ;;
+                    *) exit 0 ;;
+                esac ;;
+            builtin)
+                kdialog --title "${name}" --msgbox "${reason} It is in the Start menu." 2>/dev/null
+                setsid -f "${value}" >/dev/null 2>&1
+                exit 0 ;;
+        esac
+    done < "${KNOWN}"
+    return 0
+}
+
+winrun() { # winrun <wine args...> — run with the chosen runtime
+    if [[ "${RUNTIME}" == wine && "${ROK_WINDOWS_SANDBOX:-on}" != off ]] && in_session_view "${OPEN_DIR:-/}"; then
+        win_session "$@"
+    else
+        # A file in a Home folder the session cannot see (opened from elsewhere): its own sandbox,
+        # which also shows that folder read-only.
+        sandbox "${WIN[@]}" "$@"
+    fi
+}
+
+sandbox() { # sandbox <command...> — run a command in the sandbox
+    if [[ "${ROK_WINDOWS_SANDBOX:-on}" == off ]] || ! command -v bwrap >/dev/null 2>&1; then
+        "$@"; return
+    fi
+    local rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+    local a=(--dev-bind / / --dev-bind /dev /dev --proc /proc --unshare-pid --die-with-parent --new-session
+             --tmpfs /var/home --tmpfs /sysroot --tmpfs /tmp --tmpfs "${rt}" --chmod 0700 "${rt}")
+    [[ -d /tmp/.X11-unix ]] && a+=(--bind /tmp/.X11-unix /tmp/.X11-unix)
+    a+=(--dir "${HOME}")
+    local d
+    mkdir -p "${PREFIX}" "${WIN_CACHE}" "${HOME}/.local/share/umu" "${HOME}/.local/share/Steam/compatibilitytools.d"
+    a+=(--bind "${PREFIX}" "${PREFIX}" --bind "${WIN_CACHE}" "${HOME}/.cache"
+        --bind "${HOME}/.local/share/umu" "${HOME}/.local/share/umu"
+        --bind "${HOME}/.local/share/Steam/compatibilitytools.d" "${HOME}/.local/share/Steam/compatibilitytools.d")
+    [[ -d "${HOME}/.local/share/fonts" ]] && a+=(--ro-bind "${HOME}/.local/share/fonts" "${HOME}/.local/share/fonts")
+    local shown=("${PREFIX}") open_visible=0
+    while IFS= read -r d; do
+        a+=(--bind "${d}" "${d}"); shown+=("${d}")
+    done < <(sandbox_dirs)
+    # The folder of the file being opened, read-only, only when no allowed folder shows it already
+    # (a read-only mount on top would make e.g. Documents read-only).
+    if [[ -n "${OPEN_DIR:-}" && "${OPEN_DIR}" == "${HOME}/"* ]]; then
+        for d in "${shown[@]}"; do [[ "${OPEN_DIR}/" == "${d}/"* ]] && open_visible=1; done
+        (( open_visible )) || a+=(--ro-bind "${OPEN_DIR}" "${OPEN_DIR}")
+    fi
+    # Display and sound sockets only.
+    local s
+    for s in "${rt}"/wayland-* "${rt}/pipewire-0" "${rt}/pulse" "${XAUTHORITY:-}"; do
+        [[ -n "${s}" && -e "${s}" && "${s}" != *.lock ]] && a+=(--bind "${s}" "${s}")
+    done
+    # Session bus through a filter.
+    local bus="${rt}/bus"
+    if command -v xdg-dbus-proxy >/dev/null 2>&1 && [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+        local pdir; pdir=$(mktemp -d "${rt}/rok-run.XXXXXX")
+        xdg-dbus-proxy "${DBUS_SESSION_BUS_ADDRESS}" "${pdir}/bus" --filter \
+            --talk=org.freedesktop.Notifications --talk=org.freedesktop.ScreenSaver \
+            --talk=org.freedesktop.PowerManagement.Inhibit 2>>"${LOG}" &
+        PROXY_PID=$!
+        for _ in $(seq 1 50); do [[ -S "${pdir}/bus" ]] && break; sleep 0.1; done
+        [[ -S "${pdir}/bus" ]] && a+=(--bind "${pdir}/bus" "${bus}")
+    fi
+    DBUS_SESSION_BUS_ADDRESS="unix:path=${bus}" bwrap "${a[@]}" -- "$@"
+    local rc=$?
+    sandbox_stop
+    [[ -n "${pdir:-}" ]] && rm -rf "${pdir}"
+    return "${rc}"
+}
+
+winpath() { # winpath <unix path> — the same file as Windows sees it (drive Z: is /); a Unix path
+    # given to msiexec / regedit / cmd would be read as a "/switch"
+    local p=$1 bs='\'
+    printf 'Z:%s' "${p//\//${bs}}"
+}
+
+desktop_id() { # stable file name for a shortcut
+    printf '%s' "$1" | sha1sum | cut -c1-12
+}
+
+# Turn Windows shortcuts the program created into Start-menu entries (only ones we have not seen).
+import_shortcuts() {
+    local lnk name id icon exe_hint real desk e n rel
+    local -A seen_path=() menu_by_name=() menu_by_rel=()
+    desk=$(xdg-user-dir DESKTOP 2>/dev/null || echo "${HOME}/Desktop")
+    mkdir -p "${MENU_DIR}" "${ICON_DIR}"
+    # Programs already in the Start menu (earlier runs), so a desktop shortcut of the same program
+    # does not become a second Start-menu entry.
+    for e in "${MENU_DIR}"/*.desktop; do
+        [[ -e "${e}" ]] || continue
+        grep -q '^X-ROK-Windows-Shortcut=.*/Desktop/' "${e}" && continue
+        n=$(sed -n 's/^Name=//p' "${e}" | head -1)
+        [[ -n "${n}" ]] && menu_by_name["${n,,}"]=$(basename "${e}" .desktop)
+    done
+    while IFS= read -r -d '' lnk; do
+        # Proton links users/<you> to users/steamuser, so one shortcut is found twice: use the real path.
+        real=$(realpath -e -- "${lnk}" 2>/dev/null) || continue
+        [[ -n "${seen_path[${real}]:-}" ]] && continue
+        seen_path["${real}"]=1
+        lnk=${real}
+        name=$(basename "${lnk}" .lnk)
+        # Skip uninstallers and help links: they clutter the menu (still reachable from the program).
+        case "${name,,}" in *uninstall*|*readme*|*help*|*website*|*"web site"*) continue ;; esac
+        # GOG's install scripts (rok-gog) put their shortcuts in a "<game> [GOG.com]" Start folder: the
+        # game already has its own entry from the GOG window.
+        [[ "${lnk}" == *"[GOG.com]"* ]] && continue
+        # Start-menu shortcuts: an installer may write the same one for all users (ProgramData) and for
+        # you (AppData); keep one (ProgramData comes first). StartUp holds autostart links, not menu items.
+        rel=""
+        if [[ "${lnk}" == */"Start Menu"/* ]]; then
+            rel=${lnk#*/Start Menu/}; rel=${rel,,}
+            [[ "${rel}" == programs/startup/* ]] && continue
+            [[ -n "${menu_by_rel[${rel}]:-}" ]] && continue
+            # The same program twice under two folder names (Ubisoft writes Programs/Ubisoft/UbisoftConnect
+            # and Programs/Ubisoft/Ubisoft Connect): one Start entry per name.
+            [[ -n "${menu_by_name[${name,,}]:-}" && "${menu_by_name[${name,,}]}" != "rok-win-$(desktop_id "${lnk}")" ]] && continue
+        fi
+        # Desktop shortcut of a program already in the Start menu: only the desktop icon.
+        if [[ "${lnk}" == */Desktop/* && -n "${menu_by_name[${name,,}]:-}" ]]; then
+            id=${menu_by_name[${name,,}]}
+            if [[ "${ROK_DESKTOP_ICONS:-1}" != 0 && ! -e "${desk}/${id}.desktop" ]]; then
+                mkdir -p "${desk}"; install -m 0755 "${MENU_DIR}/${id}.desktop" "${desk}/${id}.desktop"
+            fi
+            continue
+        fi
+        id="rok-win-$(desktop_id "${lnk}")"
+        [[ -n "${rel}" ]] && menu_by_rel["${rel}"]=${id}
+        if [[ -e "${MENU_DIR}/${id}.desktop" ]]; then
+            [[ "${lnk}" == */Desktop/* ]] || menu_by_name["${name,,}"]=${id}
+            continue
+        fi
+        icon=application-x-executable
+        # Icon: the largest icon of the shortcut's target .exe. The .lnk stores the target as a
+        # plain "C:\...\x.exe" string; fall back to an .exe named like the shortcut.
+        exe_hint=""
+        local win_target
+        # (The path may run straight into the next string, e.g. "...\soffice.exewLibreOffice, the...".)
+        win_target=$(tr -d '\000' < "${lnk}" | tr -c '[:print:]' '\n' \
+            | grep -m1 -oiP '[a-z]:\\[^"*?<>|]*?\.exe' | head -1 || true)
+        if [[ -n "${win_target}" ]]; then
+            local drive=${win_target:0:1} rest=${win_target:3}
+            exe_hint="${PREFIX}/dosdevices/${drive,,}:/${rest//\\//}"
+            # Windows ignores letter case (TOTALCMD64.EXE vs totalcmd64.exe); Linux does not.
+            [[ -f "${exe_hint}" ]] || exe_hint=$(find "$(dirname "${exe_hint}")" -maxdepth 1 \
+                -iname "$(basename "${exe_hint}")" -type f -print -quit 2>/dev/null || true)
+        fi
+        if [[ -z "${exe_hint}" ]]; then
+            exe_hint=$(find "${PREFIX}/drive_c/Program Files" "${PREFIX}/drive_c/Program Files (x86)" \
+                -maxdepth 3 -iname "${name}.exe" -print -quit 2>/dev/null || true)
+        fi
+        # Games from the GOG and Epic windows (rok-gog, rok-epic) already have their own Start entry;
+        # GOG's install scripts also write Windows shortcuts for them (as S:\GOG\…, C:\…): not a second
+        # entry. Checked on the real folder the shortcut points to.
+        if [[ -n "${exe_hint}" ]]; then
+            local real_exe games_root
+            real_exe=$(realpath -m -- "${exe_hint}" 2>/dev/null)
+            games_root=$(realpath -m -- "${HOME}/Games")
+            case "${real_exe}" in "${games_root}/GOG/"*|"${games_root}/Epic/"*) continue ;; esac
+        fi
+        if [[ -n "${exe_hint}" ]] && command -v wrestool >/dev/null 2>&1 && command -v icotool >/dev/null 2>&1; then
+            local tmp
+            tmp=$(mktemp -d)
+            # Windows shows a program's first icon group (lowest in the resource list); the others are
+            # file-type icons (Firefox's group 2.. are PDF, HTML, ...). Extract only that one.
+            local grp
+            grp=$(wrestool -l -t 14 "${exe_hint}" 2>/dev/null | sed -nE 's/.*--name=([^ ]+).*/\1/p' | tr -d "'" | head -1)
+            if [[ -n "${grp}" ]] && wrestool -x -t 14 -n "${grp}" "${exe_hint}" -o "${tmp}" 2>/dev/null; then
+                # Pillow first: it reads icons icotool rejects ("incorrect total size of bitmap" in
+                # Firefox, Zoom). Biggest image of the group.
+                local ico1
+                ico1=$(find "${tmp}" -name '*.ico' -print -quit)
+                if [[ -n "${ico1}" ]] && python3 -I -c 'import sys
+from PIL import Image
+im = Image.open(sys.argv[1])
+im.size = max(im.ico.sizes())
+im.convert("RGBA").save(sys.argv[2])' "${ico1}" "${ICON_DIR}/${id}.png" 2>/dev/null; then
+                    icon="${id}"
+                fi
+            fi
+            if [[ "${icon}" != "${id}" && -n "${grp}" ]] && compgen -G "${tmp}/*.ico" >/dev/null; then
+                # icotool names images <ico>_<n>_<W>x<H>x<bits>.png. Take the biggest square image,
+                # highest colour depth.
+                local ico png
+                while IFS= read -r ico; do icotool -x -o "${tmp}" "${ico}" 2>/dev/null || true; done \
+                    < <(find "${tmp}" -name '*.ico' | sort)
+                png=$(find "${tmp}" -name '*.png' -printf '%f\n' \
+                    | sed -nE 's/^(.*)_([0-9]+)x([0-9]+)x([0-9]+)\.png$/\2 \3 \4 &/p' \
+                    | awk '$1 == $2 {print $1, $3, $4}' | sort -s -k1,1nr -k2,2nr | head -n1 | cut -d' ' -f3-)
+                if [[ -n "${png}" ]]; then cp "${tmp}/${png}" "${ICON_DIR}/${id}.png" && icon="${id}"; fi
+            fi
+            rm -rf "${tmp}"
+        fi
+        cat > "${MENU_DIR}/${id}.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=${name}
+Comment=Windows program
+Exec=rok-run "${lnk}"
+Icon=${icon}
+Categories=Wine;
+X-ROK-Windows-Shortcut=${lnk}
+EOF
+        echo "rok-run: added Start-menu entry ${name}" >> "${LOG}"
+        [[ "${lnk}" == */Desktop/* ]] || menu_by_name["${name,,}"]=${id}
+        # A desktop icon the installer made (you ticked "Create a desktop icon", as on Windows) also
+        # goes on the real desktop. ROK_DESKTOP_ICONS=0 skips it (Welcome: "Put shortcuts on the desktop" off).
+        if [[ "${lnk}" == */Desktop/* && "${ROK_DESKTOP_ICONS:-1}" != 0 ]]; then
+            mkdir -p "${desk}"
+            install -m 0755 "${MENU_DIR}/${id}.desktop" "${desk}/${id}.desktop"   # executable = trusted in KDE
+        fi
+    # Start-menu folders first, desktops last (see "Desktop shortcut of a program" above).
+    done < <(find "${PREFIX}/drive_c/ProgramData/Microsoft/Windows/Start Menu" \
+                  "${PREFIX}/drive_c/users/steamuser/AppData/Roaming/Microsoft/Windows/Start Menu" \
+                  "${PREFIX}/drive_c/users/${USER}/AppData/Roaming/Microsoft/Windows/Start Menu" \
+                  -iname '*.lnk' -print0 2>/dev/null
+             find "${PREFIX}/drive_c/users/Public/Desktop" \
+                  "${PREFIX}/drive_c/users/${USER}/Desktop" \
+                  "${PREFIX}/drive_c/users/steamuser/Desktop" \
+                  -iname '*.lnk' -print0 2>/dev/null)
+    # Entries whose Windows shortcut is gone (program uninstalled) are removed.
+    local entry target
+    for entry in "${MENU_DIR}"/*.desktop; do
+        [[ -e "${entry}" ]] || continue
+        target=$(sed -n 's/^X-ROK-Windows-Shortcut=//p' "${entry}")
+        # Copies made by older versions: a second entry for the same shortcut seen through
+        # users/<you>, or a Start-menu entry for a desktop shortcut of a program already listed.
+        local rt nm
+        rt=$(realpath -e -- "${target}" 2>/dev/null || true)
+        nm=$(sed -n 's/^Name=//p' "${entry}" | head -1)
+        if [[ -n "${rt}" && ( "${rt}" != "${target}" || ( "${target}" == */Desktop/* && -n "${menu_by_name[${nm,,}]:-}" ) ) ]]; then
+            rm -f "${entry}" "${ICON_DIR}/$(basename "${entry}" .desktop).png" "${desk}/$(basename "${entry}")"
+            continue
+        fi
+        # Second copy of a Start-menu shortcut (all users + you), or an autostart (StartUp) link.
+        if [[ "${target}" == */"Start Menu"/* ]]; then
+            rel=${target#*/Start Menu/}; rel=${rel,,}
+            if [[ "${rel}" == programs/startup/* || ( -n "${menu_by_rel[${rel}]:-}" && "${menu_by_rel[${rel}]}" != "$(basename "${entry}" .desktop)" ) ]]; then
+                rm -f "${entry}" "${ICON_DIR}/$(basename "${entry}" .desktop).png" "${desk}/$(basename "${entry}")"
+                continue
+            fi
+        fi
+        if [[ -n "${target}" && ! -e "${target}" ]]; then
+            rm -f "${entry}" "${ICON_DIR}/$(basename "${entry}" .desktop).png" "${desk}/$(basename "${entry}")"
+        fi
+    done
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${MENU_DIR%/rok-windows}" 2>/dev/null
+    # Plasma caches icons by name; a newer icon folder date makes it reload ours (e.g. a better icon
+    # for the same program after an update).
+    touch "${ICON_DIR%/256x256/apps}" 2>/dev/null || true
+    return 0
+}
+
+# A Windows game, recognised by what it loads (its import table lists DLL names in plain text):
+# game input/audio/store libraries (XInput, DirectInput, XAudio2, Bink, FMOD, PhysX, Steam, GOG, Epic).
+# DirectSound alone also appears in media players, so it counts only together with a DirectX/OpenGL
+# import. Checked on 2026-12-17: Wow.exe, Freelancer, ETS2, Nioh 3, NFS, Revolt → game; VS Code,
+# Discord, Chrome, Firefox, OBS, 7-Zip, Notepad → not.
+is_game() {
+    local libs gfx
+    libs=$(grep -aoiE '(xinput1_[0-4]|xinput9_1_0|dinput8|dinput|xaudio2_[0-9]|x3daudio1_[0-9]|steam_api(64)?|binkw(32|64)|bink2w64|fmod(ex)?(64)?|physx[a-z0-9_]*|galaxy(64)?|eossdk-win64-shipping|dsound)\.dll' "$1" 2>/dev/null | tr 'A-Z' 'a-z' | sort -u)
+    [[ -n "${libs}" ]] || return 1
+    grep -qv '^dsound\.dll$' <<< "${libs}" && return 0
+    gfx=$(grep -aoiE '(d3d8|d3d9|d3d10|d3d10_1|d3d11|d3d12|dxgi|ddraw|vulkan-1|opengl32)\.dll' "$1" 2>/dev/null | head -1)
+    [[ -n "${gfx}" ]]
+}
+
+# A game installer: GOG's offline installers (setup_<game>.exe, company "GOG.com" in the version
+# information, which Windows stores as UTF-16). The game then goes into the games folder.
+is_game_installer() {
+    grep -aqiP 'G\x00O\x00G\x00\.\x00c\x00o\x00m\x00' "$1" 2>/dev/null
+}
+
+main() {
+    case "${1:-}" in
+        ""|-h|--help) usage; exit 0 ;;
+        # Support/tests: run a Linux command inside the same sandbox (rok-run --sandbox-shell ls ~).
+        --sandbox-shell) shift; mkdir -p "${STATE}"; sandbox "$@"; exit $? ;;
+        # Start-menu entries for shortcuts a still-running installer already made (rok-install-apps).
+        --import-shortcuts) mkdir -p "${STATE}"
+            # ROK_FORCE_GAME=1 (game stores): the shortcuts of the games folder.
+            if [[ -n "${ROK_FORCE_GAME:-}" && -z "${ROK_WINEPREFIX:-}" ]]; then PREFIX="${GAMES_PREFIX}"; SESSION_DIR="${PREFIX}/.rok-session"; fi
+            import_shortcuts; exit 0 ;;
+        # Internal: the shared Windows session (see win_session). Started detached by the first program.
+        --session-start)
+            mkdir -p "${SESSION_DIR}"; echo "$$" > "${SESSION_DIR}/pid"
+            echo "=== $(date -Is) Windows session started" >> "${LOG}"
+            sandbox "$0" --session-serve "${SESSION_DIR}"
+            # Requests whose rok-run was killed leave their files behind; a new request is never
+            # older than a minute.
+            find "${SESSION_DIR}" -maxdepth 1 -name 'req.*' -mmin +1 -delete 2>/dev/null
+            # Installers can finish after their first window closed: import their shortcuts once more.
+            import_shortcuts
+            echo "=== $(date -Is) Windows session ended" >> "${LOG}"
+            exit 0 ;;
+        --session-serve) session_serve "$2"; exit 0 ;;
+    esac
+    # Runtime: Fedora's Wine (in the image, signed and updated with it) runs programs; it is newer than
+    # Proton and has the Windows functions Telegram, Zoom, Foxit and Git need (docs/COMPAT.md).
+    # Proton (umu-launcher) stays for games and as the fallback: ROK_WINE_RUNTIME=proton.
+    RUNTIME=${ROK_WINE_RUNTIME:-wine}
+    [[ "${RUNTIME}" == wine && ! -x /usr/bin/wine ]] && RUNTIME=proton
+    if [[ "${RUNTIME}" == proton ]]; then
+        command -v umu-run >/dev/null 2>&1 || fail "Windows support (umu-launcher) is missing from this system. Please report this with: rok-selftest"
+    fi
+
+    # "rok-run start <uri>" (legendary launch --origin, rok-epic): open a store link such as
+    # origin2://… or link2ea://… inside the games folder, where the EA app handles it.
+    if [[ "${1:-}" == start && "${2:-}" =~ ^[a-z0-9]+:// ]]; then
+        command -v umu-run >/dev/null 2>&1 || fail "Game support (umu-launcher) is missing from this system. Please report this with: rok-selftest"
+        PREFIX="${GAMES_PREFIX}"; SESSION_DIR="${PREFIX}/.rok-session"
+        [[ -d "${PREFIX}/drive_c" ]] || fail "Install the EA app first (Welcome > Gaming > EA app)."
+        mkdir -p "${STATE}"
+        echo "=== $(date -Is) store link ${2%%\?*}" >> "${LOG}"
+        export WINEPREFIX="${PREFIX}" GAMEID="${ROK_GAMEID:-umu-default}" PROTONPATH="${ROK_PROTON:-GE-Proton}" STORE="${ROK_STORE:-none}"
+        # (no game boost here: the EA app stays open after the game; see DECISIONS, game mode for launchers)
+        sandbox umu-run "${PREFIX}/drive_c/windows/system32/start.exe" /wait "$2" >> "${LOG}" 2>&1
+        exit $?
+    fi
+
+    local file=$1; shift
+    [[ -e "${file}" ]] || fail "File not found: ${file}"
+    file=$(realpath "${file}")
+
+    # A game (or anything already in the games folder, e.g. its Start-menu shortcut) runs with Proton.
+    if [[ -z "${ROK_WINE_RUNTIME:-}" && -z "${ROK_WINEPREFIX:-}" ]]; then
+        # ROK_FORCE_GAME=1: Files right-click → "Run as a game" for a game the check does not recognise.
+        # (real paths on both sides: /home is a link to /var/home on ROK OS, and $file is a real path)
+        if [[ -n "${ROK_FORCE_GAME:-}" || "${file}/" == "$(realpath -m -- "${GAMES_PREFIX}")/"* ]] ||
+           { [[ "${file,,}" == *.exe ]] && { is_game "${file}" || is_game_installer "${file}"; }; }; then
+            RUNTIME=proton; PREFIX="${GAMES_PREFIX}"; SESSION_DIR="${PREFIX}/.rok-session"
+            command -v umu-run >/dev/null 2>&1 || fail "Game support (umu-launcher) is missing from this system. Please report this with: rok-selftest"
+            echo "=== $(date -Is) game detected: Proton, ${PREFIX}" >> "${LOG}"
+            # Game mode: Performance power profile while this game runs (not on battery).
+            # Launchers (Ubisoft Connect, EA app, Battle.net, GOG Galaxy) stay open for hours: game mode
+            # follows the games they start instead (rok-launcher-games-watch), not the launcher itself.
+            if [[ "$(basename "${file,,}")" =~ (ubisoft|uplay|upc\.exe|ea\ app|eadesktop|ealauncher|battle\.net|gog\ galaxy|galaxyclient|epic\ games\ launcher|epicgameslauncher|rockstar\ games\ launcher) ]]; then
+                [[ -x /usr/libexec/rok/rok-launcher-games-watch ]] && \
+                    { setsid /usr/libexec/rok/rok-launcher-games-watch "${PREFIX}" "$$" >/dev/null 2>&1 & }
+            else
+                [[ -x /usr/libexec/rok/rok-game-boost ]] && { setsid /usr/libexec/rok/rok-game-boost "$$" >/dev/null 2>&1 & }
+            fi
+        fi
+    fi
+
+    mkdir -p "${STATE}" "$(dirname "${PREFIX}")"
+    # Store sign-in codes that launchers pass to games (Epic -AUTH_PASSWORD, ownership tokens) never
+    # go into the log.
+    {
+        echo "=== $(date -Is) ${file} $(printf '%s ' "$@" | sed -E 's/(AUTH_PASSWORD=|epicovt=|password=|token=|exchangecode=)[^ ]*/\1***/gI')"
+    } >> "${LOG}"
+
+    # Installers with a better home on ROK OS (native app, Windows Environment): ask first.
+    case "${file,,}" in *.exe|*.msi) offer_better "${file}" ;; esac
+
+    # Virus check before the first run of each program (virus protection on, see rok-av-scan).
+    # Files already checked are remembered by their SHA-256, so a program is checked once.
+    if [[ -e /etc/rok/antivirus-on && -x /usr/libexec/rok/rok-av-scan ]]; then
+        local sum cache="${STATE}/av-checked"
+        sum=$(sha256sum -- "${file}" 2>/dev/null | cut -d' ' -f1)
+        if [[ -n "${sum}" ]] && ! grep -qx "${sum}" "${cache}" 2>/dev/null; then
+            say "Checking $(basename "${file}") for viruses…"
+            /usr/libexec/rok/rok-av-scan "${file}" >> "${LOG}" 2>&1
+            case $? in
+                0) echo "${sum}" >> "${cache}" ;;
+                1) fail "$(basename "${file}") contains a virus. It was moved to quarantine and was not started." ;;
+                *) say "$(basename "${file}") could not be checked for viruses (the scanner is not ready yet). Starting it anyway." ;;
+            esac
+        fi
+    fi
+
+    export WINEPREFIX="${PREFIX}"
+    if [[ "${RUNTIME}" == proton ]]; then
+        export GAMEID="${ROK_GAMEID:-umu-default}"
+        export PROTONPATH="${ROK_PROTON:-GE-Proton}"
+        # ROK_STORE/ROK_GAMEID (rok-gog): umu-protonfixes applies that game's fixes.
+        export STORE="${ROK_STORE:-none}"
+        WIN=(umu-run)
+    else
+        # rok-run makes the Start-menu entries itself; Wine's own menu builder would add duplicates.
+        export WINEDLLOVERRIDES="winemenubuilder.exe=d${WINEDLLOVERRIDES:+;${WINEDLLOVERRIDES}}"
+        export WINEDEBUG="${WINEDEBUG:--all}"
+        # The sandbox ends with its first process, which would kill an installer's remaining steps
+        # (MSI service, child setups): wait for the Wine server in the same sandbox.
+        WIN=(bash -c '/usr/bin/wine "$@"; rc=$?; /usr/bin/wineserver -w; exit $rc' wine)
+    fi
+
+    if [[ ! -d "${PREFIX}/drive_c" ]]; then
+        if [[ "${RUNTIME}" == proton ]]; then
+            say "Preparing Windows support. The first time this downloads about 2 GB and takes a few minutes."
+        else
+            say "Preparing Windows support. This takes about a minute, only the first time."
+            # mscoree off while creating the folder: otherwise Wine stops on a "download Wine Mono?"
+            # window. Then the Mono MSI shipped in the image is installed (.NET programs, e.g. Slack).
+            sandbox bash -c 'WINEDLLOVERRIDES="${WINEDLLOVERRIDES};mscoree=d" /usr/bin/wineboot -i; /usr/bin/wineserver -w
+                if [ -f /usr/share/rok/wine/wine-mono.msi ]; then
+                    /usr/bin/wine msiexec /i "$(readlink -f /usr/share/rok/wine/wine-mono.msi)" /qn; /usr/bin/wineserver -w
+                fi' >> "${LOG}" 2>&1 || true
+            # Wine links the Windows desktop to the Linux one; installers would then drop raw .lnk files
+            # there next to the icons rok-run makes. Keep the Windows desktop a folder of its own.
+            local wd="${PREFIX}/drive_c/users/${USER}/Desktop"
+            if [[ -L "${wd}" ]]; then rm -f "${wd}" && mkdir -p "${wd}"; fi
+        fi
+        # Creating the Windows folder with the ROK Dark colours first: classic grey otherwise.
+        # (copied into the Windows folder: the Steam Runtime container does not show the host's /usr)
+        if [[ -f "${ROK_WINE_THEME}" ]]; then
+            mkdir -p "${PREFIX}" && cp -f "${ROK_WINE_THEME}" "${PREFIX}/rok-theme.reg"
+            sandbox "${WIN[@]}" regedit /S "$(winpath "${PREFIX}/rok-theme.reg")" >> "${LOG}" 2>&1 || true
+        fi
+    fi
+
+    local rc=0
+    OPEN_DIR=$(dirname "${file}")
+    # ROK_KEEP_CWD=1 (rok-gog): start in the caller's folder (the game's own working folder).
+    local RUN_DIR="${OPEN_DIR}"
+    [[ -n "${ROK_KEEP_CWD:-}" ]] && RUN_DIR="${PWD}"
+    # Proton runs in the Steam Runtime container, which shows only Home and a few system folders:
+    # a file elsewhere (company programs in /var/lib/rok/gpo, USB sticks in /run/media) is shared
+    # with it read-only, else msiexec / the program cannot find it.
+    if [[ "${RUNTIME}" == proton && "${OPEN_DIR}/" != "$(realpath -m "${HOME}")/"* ]]; then
+        export PRESSURE_VESSEL_FILESYSTEMS_RO="${OPEN_DIR}${PRESSURE_VESSEL_FILESYSTEMS_RO:+:${PRESSURE_VESSEL_FILESYSTEMS_RO}}"
+    fi
+    # Installers that start their program at the end (TeamViewer, ShareX, Greenshot) only exit when
+    # it is closed: add Start-menu entries every 30 s meanwhile, so they show up right away.
+    local importer=""
+    # ROK_NO_IMPORT=1 (rok-gog): the store makes the game's own Start entry; no copies from Windows.
+    if [[ "${file,,}" != *.lnk && -z "${ROK_NO_IMPORT:-}" ]]; then
+        ( while sleep 30; do import_shortcuts >/dev/null 2>&1; done ) &
+        importer=$!
+    fi
+    case "${file,,}" in
+        *.msi)  winrun msiexec /i "$(winpath "${file}")" "$@" >> "${LOG}" 2>&1 || rc=$? ;;
+        *.bat|*.cmd) winrun cmd /c "$(winpath "${file}")" "$@" >> "${LOG}" 2>&1 || rc=$? ;;
+        *.lnk)  if [[ "${RUNTIME}" == proton ]]; then
+                    # Inside Proton's container the Home folder has another path (/home vs /var/home), so
+                    # "/unix <path>" fails ("Could not translate the specified Unix filename"): a shortcut
+                    # inside the Windows folder is opened by its C:\ path instead.
+                    local pfx_real lnk_arg
+                    pfx_real=$(realpath -m -- "${PREFIX}")
+                    if [[ "${file}" == "${pfx_real}/drive_c/"* ]]; then
+                        lnk_arg=${file#"${pfx_real}/drive_c/"}; lnk_arg="C:\\${lnk_arg//\//\\}"
+                        sandbox umu-run "${PREFIX}/drive_c/windows/system32/start.exe" /wait "${lnk_arg}" "$@" >> "${LOG}" 2>&1 || rc=$?
+                    else
+                        sandbox umu-run "${PREFIX}/drive_c/windows/system32/start.exe" /wait /unix "${file}" "$@" >> "${LOG}" 2>&1 || rc=$?
+                    fi
+                else
+                    winrun start /wait /unix "${file}" "$@" >> "${LOG}" 2>&1 || rc=$?
+                fi ;;
+        *)      (cd "${RUN_DIR}" && winrun "${file}" "$@") >> "${LOG}" 2>&1 || rc=$? ;;
+    esac
+    echo "=== exit ${rc}" >> "${LOG}"
+
+    if [[ -n "${importer}" ]]; then
+        kill "${importer}" 2>/dev/null; pkill -P "${importer}" sleep 2>/dev/null
+        wait "${importer}" 2>/dev/null
+    fi
+    [[ -n "${ROK_NO_IMPORT:-}" ]] || import_shortcuts
+
+    if [[ ${rc} -ne 0 && ! -d "${PREFIX}/drive_c" ]]; then
+        fail "Windows support could not be prepared (no internet connection?). Details: ${LOG}"
+    fi
+    # Many installers and launchers exit with non-zero codes on purpose; only explain obvious failures.
+    # ROK_RUN_RC=1: exit with the program's own code (rok-gpo-programs checks msiexec's result).
+    [[ -n "${ROK_RUN_RC:-}" ]] && exit "${rc}"
+    if [[ ${rc} -ge 126 ]]; then
+        fail "$(basename "${file}") could not start on ROK OS. Details: ${LOG}"
+    fi
+    exit 0
+}
+
+main "$@"

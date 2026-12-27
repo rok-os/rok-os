@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# ok/warn/info always succeed, so "A && ok || warn" is a safe if/else in this file.
+# shellcheck disable=SC2015
+# rok-selftest: one readable report users can send us (photo or copy/paste). Read-only; never
+# changes the system and never prints secrets. Each line: OK / WARN / INFO, the check, the detail.
+# Usage: rok-selftest            (add --json for machine-readable output later)
+set -uo pipefail
+
+if [[ -t 1 ]]; then G=$'\e[32m'; Y=$'\e[33m'; B=$'\e[36m'; D=$'\e[2m'; N=$'\e[0m'; else G=; Y=; B=; D=; N=; fi
+ok()   { printf '%s%-5s%s %-22s %s\n' "$G" OK "$N" "$1" "$2"; }
+warn() { printf '%s%-5s%s %-22s %s\n' "$Y" WARN "$N" "$1" "$2"; }
+info() { printf '%s%-5s%s %-22s %s\n' "$B" INFO "$N" "$1" "$2"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# shellcheck disable=SC1091
+. /etc/os-release 2>/dev/null || true
+echo "ROK OS self-test  ${D}$(date -u '+%Y-%m-%d %H:%M UTC')${N}"
+echo
+
+# --- System ---
+info "OS" "${PRETTY_NAME:-unknown} (${VARIANT_ID:-?}, base ${ID:-?} ${VERSION_ID:-?})"
+if have bootc; then
+    img=$(bootc status --format=json 2>/dev/null | python3 -c 'import json,sys
+try:
+    s=json.load(sys.stdin)["status"]["booted"]["image"]
+    print(s["image"]["image"], s.get("version") or "", s["imageDigest"][:19])
+except Exception: print("")' 2>/dev/null)
+    # bootc status needs root; normal users read the same from rpm-ostree.
+    [[ -n "${img}" ]] || img=$(rpm-ostree status --booted --json 2>/dev/null | python3 -c 'import json,sys
+try:
+    d=[x for x in json.load(sys.stdin)["deployments"] if x.get("booted")][0]
+    print(d["container-image-reference"].split(":",1)[-1].split("://",1)[-1], d.get("version") or "", d.get("checksum","")[:12])
+except Exception: print("")' 2>/dev/null)
+    if [[ -n "${img}" ]]; then ok "Image" "${img}"; else warn "Image" "image status unavailable"; fi
+fi
+info "Kernel" "$(uname -r)"
+info "Uptime" "$(uptime -p 2>/dev/null || true)"
+
+# --- Security ---
+if have getenforce; then
+    se=$(getenforce 2>/dev/null)
+    [[ "${se}" == "Enforcing" ]] && ok "SELinux" "${se}" || warn "SELinux" "${se:-unknown} (should be Enforcing)"
+fi
+if [[ ! -d /sys/firmware/efi ]]; then
+    info "Secure Boot" "not available (PC starts in legacy BIOS mode)"
+elif have mokutil; then
+    sb=$(mokutil --sb-state 2>/dev/null | head -n1)
+    key=$(mokutil --test-key /etc/pki/akmods/certs/akmods-ublue.der 2>&1 || true)
+    case "${key}" in
+        *"already enrolled"*) keyst="ROK OS key enrolled" ;;
+        *"enrollment request"*) keyst="ROK OS key waits for the blue screen at next restart" ;;
+        *) keyst="ROK OS key not enrolled yet (Device Security)" ;;
+    esac
+    if [[ "${sb}" == *enabled* ]]; then ok "Secure Boot" "on, ${keyst}"
+    else warn "Secure Boot" "off, ${keyst}"; fi
+fi
+if have firewall-cmd; then
+    # `firewall-cmd --state` needs root; these queries work as a normal user (checked 2026-12-13).
+    fw=$(systemctl is-active firewalld 2>/dev/null)
+    if [[ "${fw}" == active ]]; then
+        ok "Firewall" "running"
+        zone=$(firewall-cmd --get-default-zone 2>/dev/null)
+        ports=$(firewall-cmd --zone="${zone}" --list-ports 2>/dev/null)
+        if [[ "${zone}" != rok ]]; then
+            warn "Firewall zone" "${zone:-unknown} (ROK default is rok: nothing inbound)"
+        elif [[ -n "${ports}" ]]; then
+            warn "Firewall zone" "rok, extra open ports: ${ports}"
+        else
+            ok "Firewall zone" "rok: $(firewall-cmd --zone=rok --list-services 2>/dev/null)"
+        fi
+    else
+        warn "Firewall" "${fw:-not running}"
+    fi
+fi
+if systemctl is-enabled sshd >/dev/null 2>&1; then warn "SSH server" "enabled"; else ok "SSH server" "off"; fi
+if [[ -e /sys/class/tpm/tpm0 ]]; then info "TPM" "present"; else info "TPM" "not found"; fi
+
+# --- Hardware & drivers ---
+if have lspci; then
+    lspci -nn 2>/dev/null | grep -Ei 'vga|3d|display' | sed 's/^[^ ]* //' | while read -r gpu; do info "GPU" "${gpu}"; done
+fi
+if have vainfo; then
+    va=$(vainfo 2>/dev/null | grep -m1 'Driver version' | sed 's/.*Driver version: *//')
+    [[ -n "${va}" ]] && ok "Video decoding" "VA-API ${va}" || warn "Video decoding" "VA-API not available"
+fi
+# Windows programs and games (rok-run, Game Stores).
+if have umu-run && have rok-run; then
+    exe_default=$(xdg-mime query default application/x-ms-dos-executable 2>/dev/null || true)
+    if [[ "${exe_default}" == rok-run.desktop ]]; then ok "Windows programs" "double-click .exe opens with rok-run"
+    else warn "Windows programs" ".exe opens with ${exe_default:-nothing}"; fi
+else
+    warn "Windows programs" "umu-run or rok-run missing"
+fi
+# Sandbox for Windows programs (rok-run: bubblewrap + D-Bus filter); a real run inside it.
+if [[ "${ROK_WINDOWS_SANDBOX:-on}" == off ]]; then warn "Windows sandbox" "off (ROK_WINDOWS_SANDBOX=off)"
+elif have bwrap && have xdg-dbus-proxy && [[ "$(rok-run --sandbox-shell sh -c 'test -e ~/.ssh || test -e ~/.config; echo $?' 2>/dev/null)" == 1 ]]; then
+    ok "Windows sandbox" "on (programs see only Documents, Downloads, Desktop, media folders, Games)"
+else warn "Windows sandbox" "not working (bwrap/xdg-dbus-proxy)"; fi
+if [[ -d "${HOME}/.local/share/rok/windows/drive_c" ]]; then info "Windows folder" "$(du -sh "${HOME}/.local/share/rok/windows" 2>/dev/null | cut -f1)"; fi
+stores="Steam"
+flatpak info com.heroicgameslauncher.hgl >/dev/null 2>&1 && stores+=", Heroic"
+flatpak info dev.vencord.Vesktop >/dev/null 2>&1 && stores+=", Discord"
+flatpak info com.mojang.Minecraft >/dev/null 2>&1 && stores+=", Minecraft"
+info "Game stores" "${stores}"
+# Steam Play for Windows games (rok-steam-setup, run before every Steam start).
+if [[ -x /usr/libexec/rok/rok-steam-setup ]]; then
+    splay=$(/usr/libexec/rok/rok-steam-setup --status 2>/dev/null)
+    case "${splay}" in
+        on*|Steam\ not*) ok "Steam Play" "${splay}" ;;
+        *) warn "Steam Play" "${splay:-unknown} (Steam > Settings > Compatibility)" ;;
+    esac
+else warn "Steam Play" "rok-steam-setup missing"; fi
+if [[ -f "${XDG_CONFIG_HOME:-${HOME}/.config}/rok/welcome-done" ]]; then ok "Welcome" "done"; else info "Welcome" "not finished (Start > Welcome)"; fi
+# ROK Glass look (artwork/theme.py): Plasma style "rok" and ROK-Dark/ROK-Light window borders.
+pstyle=$(kreadconfig6 --file plasmarc --group Theme --key name 2>/dev/null)
+deco=$(kreadconfig6 --file kwinrc --group org.kde.kdecoration2 --key theme 2>/dev/null)
+if [[ -d /usr/share/plasma/desktoptheme/rok && -d /usr/share/aurorae/themes/ROK-Dark ]]; then
+    if [[ "${pstyle:-rok}" == rok && "${deco:-__aurorae__svg__ROK-Dark}" == __aurorae__svg__ROK-* ]]; then ok "Look" "ROK Glass"
+    else info "Look" "custom (Plasma style ${pstyle:-?}, borders ${deco##*__})"; fi
+else warn "Look" "ROK Glass theme files missing"; fi
+# ROK sound theme (artwork/sounds.py) and the square caption buttons of our GTK apps.
+stheme=$(kreadconfig6 --file kdeglobals --group Sounds --key Theme 2>/dev/null)
+if [[ ! -f /usr/share/sounds/rok/stereo/desktop-login.oga ]]; then warn "Sounds" "ROK sound files missing"
+elif [[ "${stheme:-rok}" == rok ]]; then ok "Sounds" "ROK"
+else info "Sounds" "custom (${stheme})"; fi
+[[ -f /usr/share/rok/gtk/titlebar.css ]] || warn "Title bars" "ROK app title-bar style missing"
+# Security: WPAD proxy auto-detection must stay off (/etc/xdg/kded5rc; KF6 still reads that name).
+if mods=$(dbus-send --session --print-reply --dest=org.kde.kded6 /kded org.kde.kded6.loadedModules 2>/dev/null); then
+    if grep -q '"wpad_detector"' <<<"${mods}"; then warn "Proxy auto-detect" "WPAD is on (anyone on the network can offer a proxy)"
+    else ok "Proxy auto-detect" "off (WPAD)"; fi
+fi
+# Windows Environment (level 2, rok-winenv): state and whether this PC can run it.
+if [[ -x /usr/libexec/rok/rok-winenv ]]; then
+    wstate=$(/usr/libexec/rok/rok-winenv status 2>/dev/null)
+    if [[ "${wstate}" == not-set-up ]]; then
+        if [[ -e /dev/kvm ]]; then info "Windows Environment" "not set up (this PC can run it)"
+        else info "Windows Environment" "not set up; virtualisation (SVM/VT-x) is off in the BIOS"; fi
+    else
+        ok "Windows Environment" "${wstate}, USB: $(/usr/libexec/rok/rok-winenv usb list 2>/dev/null | paste -sd, - | sed 's/^$/none/')"
+    fi
+else warn "Windows Environment" "rok-winenv missing"; fi
+if [[ -s "${XDG_STATE_HOME:-${HOME}/.local/state}/rok/install-status" ]]; then
+    info "App installs" "$(tr '	
+' ': ' < "${XDG_STATE_HOME:-${HOME}/.local/state}/rok/install-status")"
+fi
+# Android apps (.apk).
+if [[ -f /var/lib/waydroid/waydroid.cfg ]]; then ok "Android apps" "ready ($(grep -c 'multi_windows = true' /var/lib/waydroid/waydroid.cfg) window mode)"
+else warn "Android apps" "not prepared (rok-android-init.service)"; fi
+if [[ -e /dev/ntsync ]]; then ok "NTSYNC" "available (faster Windows games)"; else warn "NTSYNC" "/dev/ntsync missing"; fi
+if have zramctl && [[ -n "$(zramctl --noheadings 2>/dev/null)" ]]; then ok "zram" "$(zramctl --noheadings --output NAME,DISKSIZE,ALGORITHM 2>/dev/null | head -n1 | xargs)"; else warn "zram" "off"; fi
+info "Memory" "$(free -h 2>/dev/null | awk '/^Mem:/ {print $3 " used of " $2}')"
+# Updates (uupd daily, applied at restart; pause in Device Security).
+paused=$(cat /etc/rok/updates-paused-until 2>/dev/null || true)
+if [[ -e /etc/rok/updates-off ]]; then warn "Updates" "automatic updates are switched off (Updates window)"
+elif [[ -n "${paused}" ]]; then warn "Updates" "automatic updates paused until ${paused}"
+elif systemctl is-enabled -q uupd.timer 2>/dev/null; then
+    # rpm-ostree works for normal users (bootc status needs root).
+    staged=$(rpm-ostree status --json 2>/dev/null | grep -c '"staged" *: *true' || true)
+    if [[ "${staged}" -gt 0 ]]; then info "Updates" "automatic; an update is ready, restart to finish"
+    else ok "Updates" "automatic (daily, applied at restart)"; fi
+else warn "Updates" "automatic updates are off (uupd.timer)"; fi
+# Restart at night to finish updates (rok-update-restart.timer; switch in Updates).
+if [[ -e /etc/rok/update-autorestart-off ]]; then info "Night restart" "off (restart yourself to finish updates)"
+elif systemctl is-enabled -q rok-update-restart.timer 2>/dev/null; then ok "Night restart" "on (about 5:00, only when nobody uses the PC)"
+else warn "Night restart" "rok-update-restart.timer is not enabled"; fi
+# Virus protection (ClamAV; mode chosen in Device Security).
+avmode=$(cat /etc/rok/antivirus 2>/dev/null || echo off)
+avdb=$(find /var/lib/clamav -maxdepth 1 -name 'daily.c[lv]d' -printf '%TY-%Tm-%Td' 2>/dev/null | head -c 10)
+case "${avmode}" in
+    ondemand|realtime)
+        label="on demand"; [[ "${avmode}" == realtime ]] && label="always on"
+        if [[ -n "${avdb}" ]]; then ok "Virus protection" "${label}, virus list ${avdb}"
+        else warn "Virus protection" "${label}, virus list not downloaded yet"; fi ;;
+    *) warn "Virus protection" "off (Device Security)" ;;
+esac
+# Disk encryption (lsblk works without root; details are in "Device Security").
+if lsblk -nrpso FSTYPE "$(findmnt -nvo SOURCE /sysroot 2>/dev/null || findmnt -nvo SOURCE /)" 2>/dev/null | grep -q crypto_LUKS; then
+    ok "Disk encryption" "on (manage in Device Security)"
+else info "Disk encryption" "off (chosen when installing)"; fi
+# Company domain (Start > Work or school).
+dom=$(realm list --name-only 2>/dev/null | head -n1)
+if [[ -n "${dom}" ]]; then
+    if systemctl is-active -q sssd; then ok "Company domain" "${dom} (computer $(hostname -s))"
+    else warn "Company domain" "${dom}, but sssd is not running"; fi
+else info "Company domain" "not joined (Start > Work or school)"; fi
+# / is a read-only composefs image on bootc systems; user data and apps live on /var.
+info "Disk" "$(df -h /var 2>/dev/null | awk 'NR==2 {print $3 " used of " $2 " (" $5 ")"}')"
+if [[ "$(findmnt -no FSTYPE /var 2>/dev/null)" == btrfs ]]; then
+    if findmnt -no OPTIONS /var | grep -q compress; then ok "Disk compression" "on"; else warn "Disk compression" "off"; fi
+    if [[ -e /etc/snapper/configs/home ]]; then
+        n=$(find /var/home/.snapshots -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
+        if systemctl is-active -q snapper-timeline.timer; then ok "Restore points" "on (${n} kept)"; else warn "Restore points" "configured, timer off"; fi
+        if [[ -x /usr/bin/rok-versions && -f /usr/share/kio/servicemenus/rok-previous-versions.desktop ]]; then ok "Previous versions" "right-click menu in Files"
+        else warn "Previous versions" "rok-versions or its Dolphin menu missing"; fi
+    else warn "Restore points" "off (rok-snapshots-setup.service)"; fi
+fi
+
+# --- Look ---
+lnf=$(kreadconfig6 --file kdeglobals --group KDE --key LookAndFeelPackage 2>/dev/null || true)
+[[ "${lnf}" == org.rokos.* ]] && ok "Desktop theme" "${lnf}" || info "Desktop theme" "${lnf:-default}"
+
+# --- Health ---
+failed=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | xargs)
+[[ -z "${failed}" ]] && ok "System services" "none failed" || warn "System services" "failed: ${failed}"
+ufailed=$(systemctl --user --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | xargs)
+[[ -z "${ufailed}" ]] && ok "User services" "none failed" || warn "User services" "failed: ${ufailed}"

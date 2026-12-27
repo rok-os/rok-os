@@ -1,0 +1,9 @@
+[Unit]
+Description=TEST ONLY: tester user, ssh for the build key, local update registry
+Before=firewalld.service plasmalogin.service sshd.service
+ConditionPathExists=!/var/lib/rok-vmtest.done
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-vmtest-setup
+[Install]
+WantedBy=multi-user.target

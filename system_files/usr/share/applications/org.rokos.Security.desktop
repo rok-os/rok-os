@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Device Security
+GenericName=Secure Boot, encryption and recovery key
+Comment=Secure Boot, the security chip (TPM), disk encryption and the recovery key
+Exec=rok-security
+Icon=security-high
+Categories=System;Security;Settings;
+Keywords=security;secure boot;mok;uefi;encryption;luks;tpm;bitlocker;recovery;key;disk;password;pin;
+StartupNotify=true

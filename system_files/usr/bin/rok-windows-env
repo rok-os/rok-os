@@ -1,0 +1,358 @@
+#!/usr/bin/python3 -I
+# rok-windows-env — "Windows Environment" window: set up, start/stop and manage the Windows virtual
+# machine used for programs that do not run with Wine (backend: /usr/libexec/rok/rok-winenv).
+# Pages: Set up (explains cost, licence, privacy) → Installing (live progress) → Ready (start/stop,
+# Windows desktop, programs, USB devices, remove).
+import os
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gdk, Gio, Gtk  # noqa: E402
+
+APP_ID = "org.rokos.WindowsEnvironment"
+BACKEND = "/usr/libexec/rok/rok-winenv"
+TITLEBAR_CSS = "/usr/share/rok/gtk/titlebar.css"
+EDITIONS = [
+    ("11", "Windows 11 Pro", "Recommended. Download 7.9 GB. Activate it with your own Windows 11 Pro key."),
+    ("11l", "Windows 11 LTSC", "Smaller and quieter (no Store, fewer updates). Download 4.7 GB. Needs an LTSC licence."),
+]
+RAM_CHOICES = ["4G", "6G", "8G"]
+
+CSS_DARK = """
+:root { --accent-bg-color: #7369bf; --accent-color: #968ae0; --window-bg-color: #1c1b24;
+        --view-bg-color: #16151d; --headerbar-bg-color: #22212b; --card-bg-color: #22212b;
+        --dialog-bg-color: #22212b; --window-fg-color: #ecebf5; --view-fg-color: #ecebf5; }
+"""
+CSS_LIGHT = """
+:root { --accent-bg-color: #776abb; --accent-color: #776abb; --window-bg-color: #e6e4ef;
+        --view-bg-color: #ffffff; --headerbar-bg-color: #d9d6e7; --card-bg-color: #ffffff;
+        --dialog-bg-color: #ffffff; --window-fg-color: #1d1b29; --view-fg-color: #1d1b29; }
+"""
+
+
+def rok_titlebar(*_):
+    display = Gdk.Display.get_default()
+    if display is None or not os.path.exists(TITLEBAR_CSS):
+        return
+    css = Gtk.CssProvider()
+    css.load_from_path(TITLEBAR_CSS)
+    Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
+
+
+def current_scheme():
+    try:
+        out = subprocess.run(["kreadconfig6", "--file", "kdeglobals", "--group", "General", "--key", "ColorScheme"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    return "light" if "Light" in out else "dark"
+
+
+def backend(*args, timeout=20):
+    try:
+        r = subprocess.run([BACKEND, *args], capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip().removeprefix("rok-winenv: ")
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "", str(e)
+
+
+def host_ram_gb():
+    try:
+        with open("/proc/meminfo") as f:
+            return int(f.readline().split()[1]) // (1024 * 1024)
+    except OSError:
+        return 0
+
+
+def lsusb_devices():
+    """[(vendor:product, description)] of plugged-in USB devices, hubs left out."""
+    try:
+        out = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    devs = []
+    for line in out.splitlines():
+        parts = line.split("ID ", 1)
+        if len(parts) != 2:
+            continue
+        vid_pid, _, desc = parts[1].partition(" ")
+        if "hub" in desc.lower():
+            continue
+        devs.append((vid_pid.lower(), desc.strip() or vid_pid))
+    return devs
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Windows Environment", default_width=760, default_height=720)
+        self.toasts = Adw.ToastOverlay()
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        view.set_content(self.stack)
+        self.toasts.set_child(view)
+        self.set_content(self.toasts)
+        self.timer = None
+        self.refresh()
+
+    # ---------- helpers ----------
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text, timeout=5))
+
+    def page(self, name, build):
+        old = self.stack.get_child_by_name(name)
+        if old:
+            self.stack.remove(old)
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        clamp = Adw.Clamp(maximum_size=640, margin_top=18, margin_bottom=24, margin_start=16, margin_end=16)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        clamp.set_child(box)
+        scroller.set_child(clamp)
+        build(box)
+        self.stack.add_named(scroller, name)
+        self.stack.set_visible_child_name(name)
+
+    def run_async(self, args, done, timeout=900):
+        def worker():
+            rc, out, err = backend(*args, timeout=timeout)
+            GLib.idle_add(done, rc, out, err)
+        import threading
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh(self, *_):
+        _, state, _ = backend("status")
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
+        if state == "not-set-up":
+            self.page("setup", self.build_setup)
+        elif state == "installing":
+            self.page("installing", self.build_installing)
+            self.timer = GLib.timeout_add_seconds(5, self.poll_install)
+        else:
+            self.page("ready", lambda b: self.build_ready(b, state))
+            self.timer = GLib.timeout_add_seconds(10, self.poll_state, state)
+        return False
+
+    # ---------- set up ----------
+    def build_setup(self, box):
+        box.append(Adw.StatusPage(icon_name="computer-symbolic", title="Windows Environment",
+                                  description="Runs a real Windows in the background for the few programs that do "
+                                              "not work on ROK OS directly: accounting apps, e-signature tokens, "
+                                              "ANAF PDF forms. Its programs open as normal windows here."))
+        facts = Adw.PreferencesGroup(title="Before you start")
+        for icon, title, sub in [
+            ("drive-harddisk-symbolic", "About 40 GB of disk space",
+             "Windows is downloaded from Microsoft (5–8 GB) and installed. This takes 20–60 minutes."),
+            ("memory-symbolic", "Memory only while it runs",
+             "Windows uses the memory you choose below while one of its programs is open. It stops by itself "
+             "15 minutes after you close the last one."),
+            ("dialog-password-symbolic", "Your own Windows licence",
+             "ROK OS does not include Windows. Without a key Windows works but asks to be activated. "
+             "Windows Home cannot run single programs as windows, so Pro or LTSC is used."),
+            ("security-high-symbolic", "Private and separate",
+             "Windows sees only your Documents, Downloads and Desktop folders, and only this PC can connect to it. "
+             "Windows Defender stays on inside it."),
+        ]:
+            row = Adw.ActionRow(title=title, subtitle=sub)
+            row.add_prefix(Gtk.Image(icon_name=icon))
+            facts.add(row)
+        box.append(facts)
+
+        opts = Adw.PreferencesGroup(title="Options")
+        self.edition = Adw.ComboRow(title="Windows edition",
+                                    model=Gtk.StringList.new([e[1] for e in EDITIONS]))
+        self.edition.set_subtitle(EDITIONS[0][2])
+        self.edition.connect("notify::selected", lambda r, *_: r.set_subtitle(EDITIONS[r.get_selected()][2]))
+        opts.add(self.edition)
+        total = host_ram_gb()
+        choices = [c for c in RAM_CHOICES if int(c[:-1]) <= max(4, total // 2)]
+        self.ram_choices = choices
+        self.ram = Adw.ComboRow(title="Memory for Windows",
+                                subtitle=f"This PC has {total} GB. 4 GB is enough for office and accounting programs.",
+                                model=Gtk.StringList.new([c.replace("G", " GB") for c in choices]))
+        opts.add(self.ram)
+        self.key = Adw.EntryRow(title="Windows product key (optional, you can add it later in Windows)")
+        opts.add(self.key)
+        box.append(opts)
+
+        problem = self.host_problem(total)
+        btn = Gtk.Button(label="Set up Windows Environment", halign=Gtk.Align.CENTER, sensitive=problem is None)
+        btn.add_css_class("suggested-action")
+        btn.add_css_class("pill")
+        btn.connect("clicked", self.on_setup)
+        if problem:
+            box.append(Gtk.Label(label=problem, wrap=True, css_classes=["error"]))
+        box.append(btn)
+
+    def host_problem(self, total):
+        if not os.path.exists("/dev/kvm"):
+            return ("Virtualisation is turned off on this PC. Restart, open the BIOS/UEFI settings and turn on "
+                    "\"SVM Mode\" (AMD) or \"Intel Virtualization Technology\", then open this window again.")
+        if total and total < 8:
+            return f"This PC has {total} GB of memory. The Windows Environment needs at least 8 GB."
+        return None
+
+    def on_setup(self, btn):
+        btn.set_sensitive(False)
+        btn.set_label("Starting…")
+        args = ["setup", "--edition", EDITIONS[self.edition.get_selected()][0],
+                "--ram", self.ram_choices[self.ram.get_selected()], "--cpus", "2"]
+        key = self.key.get_text().strip()
+        if key:
+            args += ["--key", key]
+
+        def done(rc, _out, err):
+            if rc != 0:
+                self.toast(err or "Set up failed.")
+                btn.set_sensitive(True)
+                btn.set_label("Set up Windows Environment")
+                return
+            self.refresh()
+        self.run_async(args, done)
+
+    # ---------- installing ----------
+    def build_installing(self, box):
+        box.append(Adw.StatusPage(icon_name="folder-download-symbolic", title="Installing Windows",
+                                  description="Windows is being downloaded from Microsoft and installed. This takes "
+                                              "20–60 minutes. You can close this window and keep working; you get a "
+                                              "message when it is ready."))
+        self.bar = Gtk.ProgressBar(show_text=False)
+        self.bar.pulse()
+        box.append(self.bar)
+        self.step = Gtk.Label(label="Starting…", wrap=True, css_classes=["dim-label"])
+        box.append(self.step)
+
+    def poll_install(self):
+        self.bar.pulse()
+        _, state, _ = backend("status")
+        if state != "installing":
+            if state == "running":
+                subprocess.run(["notify-send", "--app-name=Windows Environment", "--icon=computer",
+                                "Windows Environment", "Windows is ready. Its programs appear in the Start menu "
+                                "after you install them."], check=False)
+            self.timer = None
+            self.refresh()
+            return False
+        _, line, _ = backend("progress")
+        if line:
+            self.step.set_label(line)
+        return True
+
+    # ---------- ready ----------
+    def build_ready(self, box, state):
+        running = state == "running"
+        box.append(Adw.StatusPage(icon_name="computer-symbolic", title="Windows Environment",
+                                  description="Running" if running else "Stopped — it starts by itself when you open "
+                                  "one of its programs."))
+        actions = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
+        desk = Gtk.Button(label="Open Windows desktop")
+        desk.add_css_class("suggested-action")
+        desk.add_css_class("pill")
+        desk.connect("clicked", lambda *_: subprocess.Popen([BACKEND, "desktop"], start_new_session=True))
+        actions.append(desk)
+        toggle = Gtk.Button(label="Stop Windows" if running else "Start Windows")
+        toggle.add_css_class("pill")
+        toggle.connect("clicked", self.on_toggle, running)
+        actions.append(toggle)
+        box.append(actions)
+
+        apps = Adw.PreferencesGroup(title="Windows programs",
+                                    description="Install programs inside the Windows desktop as usual. They appear "
+                                                "here and in the Start menu after the next Windows sign-in.")
+        backend("sync-apps")
+        app_dir = os.path.join(GLib.get_user_data_dir(), "applications", "rok-winenv")
+        entries = sorted(f for f in os.listdir(app_dir) if f.startswith("rok-winenv-app-")) if os.path.isdir(app_dir) else []
+        if not entries:
+            apps.add(Adw.ActionRow(title="No programs yet", subtitle="Open the Windows desktop and install one."))
+        for f in entries:
+            info = Gio.DesktopAppInfo.new_from_filename(os.path.join(app_dir, f))
+            if not info:
+                continue
+            row = Adw.ActionRow(title=GLib.markup_escape_text(info.get_name()), activatable=True)
+            icon = info.get_icon()
+            if icon:
+                row.add_prefix(Gtk.Image(gicon=icon, pixel_size=32))
+            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+            row.connect("activated", lambda _r, i=info: i.launch([], None))
+            apps.add(row)
+        box.append(apps)
+
+        usb = Adw.PreferencesGroup(title="USB devices for Windows",
+                                   description="E-signature tokens, licence dongles and fiscal printers that need "
+                                               "Windows drivers. Changes apply the next time Windows starts.")
+        _, listed, _ = backend("usb", "list")
+        listed = set(listed.split())
+        devs = lsusb_devices()
+        for vid_pid, desc in devs:
+            row = Adw.SwitchRow(title=GLib.markup_escape_text(desc), subtitle=vid_pid, active=vid_pid in listed)
+            row.connect("notify::active", self.on_usb, vid_pid)
+            usb.add(row)
+        if not devs:
+            usb.add(Adw.ActionRow(title="No USB devices found"))
+        box.append(usb)
+
+        danger = Adw.PreferencesGroup(title="Remove")
+        rm = Adw.ActionRow(title="Remove the Windows Environment",
+                           subtitle="Deletes Windows and everything installed inside it. Your Documents, Downloads and "
+                                    "Desktop files stay.", activatable=True)
+        rm.add_suffix(Gtk.Image(icon_name="user-trash-symbolic"))
+        rm.connect("activated", self.on_remove)
+        danger.add(rm)
+        box.append(danger)
+
+    def poll_state(self, was):
+        _, state, _ = backend("status")
+        if state != was:
+            self.timer = None
+            self.refresh()
+            return False
+        return True
+
+    def on_toggle(self, btn, running):
+        btn.set_sensitive(False)
+        btn.set_label("Stopping…" if running else "Starting…")
+        self.run_async(["stop" if running else "start"], lambda rc, _o, err: (self.toast(err) if rc else None,
+                                                                             self.refresh()))
+
+    def on_usb(self, row, _pspec, vid_pid):
+        rc, _o, err = backend("usb", "add" if row.get_active() else "remove", vid_pid)
+        self.toast(err if err else "Changed. It applies the next time Windows starts.")
+
+    def on_remove(self, *_):
+        d = Adw.AlertDialog(heading="Remove the Windows Environment?",
+                            body="Windows and every program installed inside it are deleted. This cannot be undone. "
+                                 "Your Documents, Downloads and Desktop files are not touched.")
+        d.add_response("cancel", "Cancel")
+        d.add_response("remove", "Remove")
+        d.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+        d.connect("response", lambda _d, r: r == "remove" and self.run_async(["remove"], lambda *a: self.refresh()))
+        d.present(self)
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.connect("startup", rok_titlebar)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        light = current_scheme() == "light"
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.FORCE_LIGHT if light else Adw.ColorScheme.FORCE_DARK)
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS_LIGHT if light else CSS_DARK)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def do_activate(self):
+        win = self.props.active_window or Window(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

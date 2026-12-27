@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                           revision="1.0" schemaVersion="1.0"
+                           xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <displayName>ROK OS</displayName>
+  <description>Settings for PCs running ROK OS.</description>
+  <resources>
+    <stringTable>
+      <string id="SUPPORTED_ROKOS">ROK OS</string>
+      <string id="ROKOS">ROK OS</string>
+      <string id="Programs">Programs</string>
+      <string id="Remote">Remote access</string>
+      <string id="Security">Security</string>
+      <string id="Network">Network</string>
+      <string id="CompanyWifi">Company Wi-Fi (WPA2/WPA3-Enterprise, RADIUS)</string>
+      <string id="CompanyWifi_Help">Adds the company Wi-Fi network for every user. People sign in with their domain user name and password (PEAP with MSCHAPv2, as with Windows and NPS); the password is asked once and kept in the user's wallet.
+
+Also set "RADIUS server for company networks", so ROK OS gives the password only to your real RADIUS server.</string>
+      <string id="Wired8021X">Company wired network (802.1X)</string>
+      <string id="Wired8021X_Help">Enabled: network cables use 802.1X sign-in with the domain user name and password (PEAP with MSCHAPv2). Use it when your switches require 802.1X.
+
+Also set "RADIUS server for company networks".</string>
+      <string id="RadiusServer">RADIUS server for company networks</string>
+      <string id="RadiusServer_Help">Server name: the name in your RADIUS (NPS) server's certificate, for example radius.company.local.
+CA certificate: a network path to the certificate of the authority that issued it (.cer or .pem), readable by computers, for example \\company.local\SYSVOL\company.local\certs\radius-ca.cer
+
+Without both, ROK OS does not create the company networks: it never sends passwords to a server it cannot check.</string>
+      <string id="FlatpakApps">Install apps from Flathub</string>
+      <string id="FlatpakApps_Help">Installs these apps for everyone on the PC, from Flathub (the ROK OS app store). Use the app ID shown on flathub.org, one per line, for example: org.libreoffice.LibreOffice, com.google.Chrome, us.zoom.Zoom.
+
+Apps you remove from this list are uninstalled at the next refresh.</string>
+      <string id="WindowsPrograms">Install Windows programs (.msi, .exe)</string>
+      <string id="WindowsPrograms_Help">Installs these Windows programs for every user who signs in, as on Windows with Software Installation. One file per line, as a network path the computer account can read, for example: \fileserver\software\7z2408-x64.msi
+
+.msi packages install silently. An .exe installer opens its own setup window. Programs run with ROK OS Windows support (Proton) in its sandbox, and are checked for viruses first. Windows programs that need drivers or system services may not work.</string>
+      <string id="RemoteSSH">Allow remote command line (SSH) for Domain Admins</string>
+      <string id="RemoteSSH_Help">Enabled: members of Domain Admins can open a remote command line with ssh (for example from PowerShell: ssh user@pcname). Sign-in uses Kerberos or the domain password. Other users cannot connect.
+
+Disabled or not configured: no remote command line (the ROK OS default).</string>
+      <string id="RemoteDesktop">Allow Remote Desktop (RDP) to the user's own desktop</string>
+      <string id="RemoteDesktop_Help">Enabled: people can connect to their own ROK OS desktop with Remote Desktop Connection (mstsc) or any RDP app, for example from home over the company VPN. They sign in with their own user name and domain password and see the same desktop as at the PC, so they must be signed in at the PC (the screen can be locked). Port 3389 is opened in the firewall.
+
+Disabled or not configured: no Remote Desktop (the ROK OS default). For support by administrators, use "Allow remote command line (SSH) for Domain Admins".</string>
+      <string id="Antivirus">Virus protection</string>
+      <string id="Antivirus_Help">Sets the virus protection mode (ClamAV) and stops users from changing it.
+
+On demand (recommended): new downloads and every Windows program before its first start are checked.
+Always on: files are checked whenever they are opened. Uses about 1 GB of RAM.
+Off: no checks.</string>
+      <string id="AV_ondemand">On demand (recommended)</string>
+      <string id="AV_realtime">Always on</string>
+      <string id="AV_off">Off</string>
+      <string id="BlockUSBStorage">Block USB storage</string>
+      <string id="BlockUSBStorage_Help">Enabled: USB sticks and USB disks are not mounted. Keyboards, mice, printers and phones charging still work.
+
+Disabled or not configured: USB storage works.</string>
+    </stringTable>
+    <presentationTable>
+      <presentation id="FlatpakApps"><listBox refId="FlatpakAppsList">App IDs</listBox></presentation>
+      <presentation id="WindowsPrograms"><listBox refId="WindowsProgramsList">Network paths</listBox></presentation>
+      <presentation id="Antivirus"><dropdownList refId="AntivirusMode" defaultItem="0">Mode</dropdownList></presentation>
+      <presentation id="CompanyWifi"><textBox refId="WifiSSID"><label>Network name (SSID)</label></textBox></presentation>
+      <presentation id="RadiusServer">
+        <textBox refId="ServerName"><label>Server name in the certificate</label></textBox>
+        <textBox refId="CACert"><label>CA certificate (network path)</label></textBox>
+      </presentation>
+    </presentationTable>
+  </resources>
+</policyDefinitionResources>

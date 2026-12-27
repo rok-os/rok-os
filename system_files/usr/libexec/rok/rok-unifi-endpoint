@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# rok-unifi-endpoint — install Ubiquiti's UniFi Endpoint (One-Click VPN, UniFi Identity) for Linux.
+# Root, through pkexec (polkit action org.rokos.unifi-endpoint: administrator password).
+#
+# The app is proprietary, so ROK OS cannot ship it: it is downloaded from Ubiquiti on this PC.
+# Ubiquiti's own update service (fw-update.ui.com, the links on ui.com/download/app/endpoint-desktop)
+# names the latest release, its file on fw-download.ubnt.com and its SHA-256; the file is checked
+# against that checksum before anything is installed. The RPM needs the host (NetworkManager,
+# WireGuard, polkit, a user service), so it is layered onto the image with rpm-ostree; automatic
+# updates (uupd) keep layered packages. Checked 2026-12-19: v1.1.7-28, all dependencies in the image.
+#
+#   install   download, verify, layer (applied live when possible, otherwise at the next restart)
+#   remove    remove it (at the next restart)
+#   status    installed=<yes|pending|no> version=<v>
+set -euo pipefail
+export LC_ALL=C
+
+API="https://fw-update.ui.com/api/v2/firmware-latest?filter=eq~~product~~unifi-endpoint-desktop-app-rpm&filter=eq~~platform~~linux&filter=eq~~channel~~release"
+CACHE=/var/cache/rok/unifi-endpoint
+PKG=unifi-endpoint
+
+status() {
+    if rpm -q "${PKG}" >/dev/null 2>&1; then
+        echo "installed=yes version=$(rpm -q --qf '%{VERSION}-%{RELEASE}' "${PKG}")"
+    elif rpm-ostree status --json 2>/dev/null | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+pend = [x for x in d.get("deployments", []) if not x.get("booted")][:1]
+sys.exit(0 if pend and any("unifi-endpoint" in p for p in pend[0].get("requested-local-packages", []) + pend[0].get("requested-packages", [])) else 1)'; then
+        echo "installed=pending version="
+    else
+        echo "installed=no version="
+    fi
+}
+
+install_it() {
+    mkdir -p "${CACHE}"; chmod 0700 "${CACHE}"
+    local meta url sum version file
+    meta=$(curl -fsSL --retry 3 -m 60 "${API}") || { echo "error=ubiquiti-unreachable"; exit 2; }
+    read -r url sum version < <(python3 -I -c '
+import json, sys
+fw = json.load(sys.stdin)["_embedded"]["firmware"][0]
+print(fw["_links"]["data"]["href"], fw["sha256_checksum"], fw["version"])' <<<"${meta}") \
+        || { echo "error=bad-answer"; exit 2; }
+    # Only Ubiquiti's own download host, over HTTPS.
+    [[ "${url}" =~ ^https://fw-download\.ubnt\.com/data/unifi-endpoint-desktop-app-rpm/[A-Za-z0-9._-]+\.rpm$ ]] \
+        || { echo "error=unexpected-url"; exit 2; }
+    [[ "${sum}" =~ ^[0-9a-f]{64}$ ]] || { echo "error=bad-checksum-value"; exit 2; }
+    file="${CACHE}/unifi-endpoint-${version#v}.rpm"
+    echo "step=download version=${version}"
+    curl -fsSL --retry 3 -o "${file}.part" "${url}" || { rm -f "${file}.part"; echo "error=download-failed"; exit 2; }
+    if [[ "$(sha256sum "${file}.part" | cut -d' ' -f1)" != "${sum}" ]]; then
+        rm -f "${file}.part"; echo "error=checksum-mismatch"; exit 3
+    fi
+    mv -f "${file}.part" "${file}"
+    [[ "$(rpm -qp --qf '%{NAME}' "${file}" 2>/dev/null)" == "${PKG}" ]] || { echo "error=not-unifi-endpoint"; exit 3; }
+    echo "step=install"
+    local result
+    if rpm-ostree install --idempotent --apply-live -y "${file}" >/dev/null 2>&1; then
+        result=ready
+    elif rpm-ostree install --idempotent -y "${file}" >/dev/null 2>&1; then
+        result=restart
+    else
+        echo "error=install-failed"; exit 4
+    fi
+    # The package ships its per-user service (socket-activated) but does not turn it on: without it
+    # the app cannot connect the VPN. On for every user (/etc/systemd/user), started on demand only.
+    systemctl --global enable UniFi-Endpoint-Daemon.socket >/dev/null 2>&1 || true
+    echo "result=${result}"
+}
+
+case "${1:-}" in
+    status)  status ;;
+    install) install_it ;;
+    remove)  systemctl --global disable UniFi-Endpoint-Daemon.socket >/dev/null 2>&1 || true
+             rpm-ostree uninstall -y "${PKG}" >/dev/null 2>&1 && echo "result=restart" || { echo "error=remove-failed"; exit 4; } ;;
+    *) echo "usage: rok-unifi-endpoint install|remove|status" >&2; exit 64 ;;
+esac

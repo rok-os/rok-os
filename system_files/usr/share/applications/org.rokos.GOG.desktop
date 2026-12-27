@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=GOG
+GenericName=GOG Games
+Comment=Sign in to GOG, install and play your GOG.com games
+Exec=rok-gog
+Icon=org.rokos.GOG
+Terminal=false
+NoDisplay=true
+Categories=Game;
+Keywords=gog;games;cyberpunk;galaxy;
+StartupNotify=true

@@ -1,0 +1,25 @@
+/* ROK OS caption buttons for our own GTK 4 / libadwaita apps (ROK Glass, 2026-12-16).
+   Square 46x32 buttons flush with the top-right corner and a 32 px title bar, like the ROK window
+   borders (Aurorae, artwork/theme.py); Close turns rose on hover. Original artwork, no Microsoft assets.
+   Loaded by each ROK app at a higher priority than the libadwaita theme (rok_titlebar()). */
+headerbar,
+window:not(.ssd-frame) > headerbar.titlebar,
+toolbarview > .top-bar headerbar { min-height: 32px; }
+headerbar > windowhandle > box,
+toolbarview > .top-bar headerbar > windowhandle > box { padding: 0 0 0 6px; }
+windowcontrols { border-spacing: 0; }
+windowcontrols > button,
+windowcontrols > button.image-button,
+windowcontrols > button.image-button:hover,
+windowcontrols > button.image-button:active {
+  min-width: 46px; min-height: 32px; margin: 0; padding: 0; border-radius: 0;
+  background: none; box-shadow: none; transition: background-color 120ms ease-out;
+}
+windowcontrols > button > image {
+  background: none; box-shadow: none; padding: 0; border-radius: 0; -gtk-icon-size: 16px;
+}
+windowcontrols > button.image-button:hover { background-color: color-mix(in srgb, currentColor 10%, transparent); }
+windowcontrols > button.image-button:active { background-color: color-mix(in srgb, currentColor 18%, transparent); }
+windowcontrols > button.close.image-button:hover { background-image: linear-gradient(135deg, #f0506a, #c8327e); color: #ffffff; }
+windowcontrols > button.close.image-button:active { background-image: linear-gradient(135deg, #d4405c, #a8286c); color: #ffffff; }
+windowcontrols > button:backdrop > image { opacity: 0.55; }

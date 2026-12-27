@@ -1,0 +1,10 @@
+[Unit]
+Description=Remote Desktop from Group Policy (ROK OS)
+After=plasma-workspace.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-gpo-rdp
+
+[Install]
+WantedBy=plasma-workspace.target

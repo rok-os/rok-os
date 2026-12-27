@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Work or school
+GenericName=Join a company domain
+Comment=Join this PC to your company's domain (Active Directory) so company accounts can sign in
+Exec=rok-security --domain
+Icon=network-workgroup
+Categories=Settings;System;
+Keywords=domain;active directory;ad;join;company;work;school;ldap;kerberos;
+StartupNotify=true

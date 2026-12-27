@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# rok-games — kept for old shortcuts and habits: "Game Stores" is now the gaming page of Welcome
+# (rok-welcome --games), which installs every store by itself (rok-install-apps).
+exec rok-welcome --games "$@"

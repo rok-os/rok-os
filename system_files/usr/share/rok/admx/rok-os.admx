@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ROK OS administrative template. Copy rok-os.admx and en-US\rok-os.adml to the domain's
+     Central Store: \<domain>\SYSVOL\<domain>\Policies\PolicyDefinitions\ (and en-US\).
+     Then: Group Policy Management > Edit > Computer Configuration > Policies >
+     Administrative Templates > ROK OS. ROK OS PCs apply it within 90 minutes or at `gpupdate`. -->
+<policyDefinitions xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   revision="1.0" schemaVersion="1.0"
+                   xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <policyNamespaces>
+    <target prefix="rokos" namespace="ROKIT.Policies.ROKOS" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <supportedOn>
+    <definitions>
+      <definition name="SUPPORTED_ROKOS" displayName="$(string.SUPPORTED_ROKOS)" />
+    </definitions>
+  </supportedOn>
+  <categories>
+    <category name="ROKOS" displayName="$(string.ROKOS)" />
+    <category name="Programs" displayName="$(string.Programs)"><parentCategory ref="ROKOS" /></category>
+    <category name="Remote" displayName="$(string.Remote)"><parentCategory ref="ROKOS" /></category>
+    <category name="Security" displayName="$(string.Security)"><parentCategory ref="ROKOS" /></category>
+    <category name="Network" displayName="$(string.Network)"><parentCategory ref="ROKOS" /></category>
+  </categories>
+  <policies>
+    <policy name="FlatpakApps" class="Machine" displayName="$(string.FlatpakApps)" explainText="$(string.FlatpakApps_Help)"
+            presentation="$(presentation.FlatpakApps)" key="Software\Policies\ROK OS\Programs\Flatpak">
+      <parentCategory ref="Programs" />
+      <supportedOn ref="SUPPORTED_ROKOS" />
+      <elements>
+        <list id="FlatpakAppsList" key="Software\Policies\ROK OS\Programs\Flatpak" valuePrefix="" />
+      </elements>
+    </policy>
+    <policy name="WindowsPrograms" class="Machine" displayName="$(string.WindowsPrograms)" explainText="$(string.WindowsPrograms_Help)"
+            presentation="$(presentation.WindowsPrograms)" key="Software\Policies\ROK OS\Programs\Windows">
+      <parentCategory ref="Programs" />
+      <supportedOn ref="SUPPORTED_ROKOS" />
+      <elements>
+        <list id="WindowsProgramsList" key="Software\Policies\ROK OS\Programs\Windows" valuePrefix="" />
+      </elements>
+    </policy>
+    <policy name="RemoteSSH" class="Machine" displayName="$(string.RemoteSSH)" explainText="$(string.RemoteSSH_Help)"
+            key="Software\Policies\ROK OS\Remote" valueName="SSH">
+      <parentCategory ref="Remote" />
+      <supportedOn ref="SUPPORTED_ROKOS" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="RemoteDesktop" class="Machine" displayName="$(string.RemoteDesktop)" explainText="$(string.RemoteDesktop_Help)"
+            key="Software\Policies\ROK OS\Remote" valueName="RemoteDesktop">
+      <parentCategory ref="Remote" />
+      <supportedOn ref="SUPPORTED_ROKOS" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="Antivirus" class="Machine" displayName="$(string.Antivirus)" explainText="$(string.Antivirus_Help)"
+            presentation="$(presentation.Antivirus)" key="Software\Policies\ROK OS\Security">
+      <parentCategory ref="Security" />
+      <supportedOn ref="SUPPORTED_ROKOS" />
+      <elements>
+        <enum id="AntivirusMode" valueName="Antivirus" required="true">
+          <item displayName="$(string.AV_ondemand)"><value><string>ondemand</string></value></item>
+          <item displayName="$(string.AV_realtime)"><value><string>realtime</string></value></item>
+          <item displayName="$(string.AV_off)"><value><string>off</string></value></item>
+        </enum>
+      </elements>
+    </policy>
+    <policy name="BlockUSBStorage" class="Machine" displayName="$(string.BlockUSBStorage)" explainText="$(string.BlockUSBStorage_Help)"
+            key="Software\Policies\ROK OS\Security" valueName="BlockUSBStorage">
+      <parentCategory ref="Security" />
+      <supportedOn ref="SUPPORTED_ROKOS" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="CompanyWifi" class="Machine" displayName="$(string.CompanyWifi)" explainText="$(string.CompanyWifi_Help)"
+            presentation="$(presentation.CompanyWifi)" key="Software\Policies\ROK OS\Network">
+      <parentCategory ref="Network" />
+      <supportedOn ref="SUPPORTED_ROKOS" />
+      <elements>
+        <text id="WifiSSID" valueName="WifiSSID" required="true" maxLength="32" />
+      </elements>
+    </policy>
+    <policy name="Wired8021X" class="Machine" displayName="$(string.Wired8021X)" explainText="$(string.Wired8021X_Help)"
+            key="Software\Policies\ROK OS\Network" valueName="Wired8021X">
+      <parentCategory ref="Network" />
+      <supportedOn ref="SUPPORTED_ROKOS" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="RadiusServer" class="Machine" displayName="$(string.RadiusServer)" explainText="$(string.RadiusServer_Help)"
+            presentation="$(presentation.RadiusServer)" key="Software\Policies\ROK OS\Network">
+      <parentCategory ref="Network" />
+      <supportedOn ref="SUPPORTED_ROKOS" />
+      <elements>
+        <text id="ServerName" valueName="RadiusServerName" required="true" />
+        <text id="CACert" valueName="RadiusCACert" required="true" />
+      </elements>
+    </policy>
+  </policies>
+</policyDefinitions>

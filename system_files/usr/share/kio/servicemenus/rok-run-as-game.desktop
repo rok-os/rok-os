@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Service
+MimeType=application/x-ms-dos-executable;application/x-msdownload;application/vnd.microsoft.portable-executable;
+Actions=runAsGame;
+X-KDE-Priority=TopLevel
+X-KDE-Protocols=file
+
+[Desktop Action runAsGame]
+Name=Run as a game
+Icon=input-gaming
+Exec=env ROK_FORCE_GAME=1 rok-run %f

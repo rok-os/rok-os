@@ -1,0 +1,12 @@
+[Unit]
+Description=Group Policy refresh (ROK OS)
+Documentation=man:samba-gpupdate(8)
+ConditionPathExists=/etc/krb5.keytab
+ConditionPathExists=/etc/samba/smb.conf
+Wants=network-online.target
+After=network-online.target sssd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-gpupdate
+TimeoutStartSec=30min

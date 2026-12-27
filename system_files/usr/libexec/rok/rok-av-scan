@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# ROK OS virus check, run as the user (no root): sends files to clamd (rok-clamd.socket starts it)
+# with --fdpass, so clamd never needs access to the user's folders.
+#   rok-av-scan FILE...          check files; exit 0 clean (or protection off), 1 threat found (moved to
+#                                quarantine), 2 could not check
+#   rok-av-scan --downloads      check new files in Downloads (rok-av-downloads.path)
+#   rok-av-scan --onaccess       notify about threats "Always on" mode found in this user's files
+# Threats go to ~/.local/share/rok/quarantine (unreadable, listed in index.tsv) with a notification.
+set -uo pipefail
+
+MODE=$(cat /etc/rok/antivirus 2>/dev/null || echo off)
+STATE="${XDG_STATE_HOME:-${HOME}/.local/state}/rok"
+QUAR="${XDG_DATA_HOME:-${HOME}/.local/share}/rok/quarantine"
+mkdir -p "${STATE}"
+
+notify() { # notify <title> <body>
+    command -v notify-send >/dev/null 2>&1 &&
+        notify-send -u normal -a "Virus protection" -i security-low "$1" "$2" 2>/dev/null || true
+    echo "rok-av-scan: $1: $2" >&2
+}
+
+quarantine() { # quarantine <path> <signature>
+    local f=$1 sig=$2 name dest
+    name=$(basename "${f}")
+    mkdir -p -m 0700 "${QUAR}"
+    dest="${QUAR}/$(date +%Y%m%d-%H%M%S)-${name}"
+    if mv -f -- "${f}" "${dest}" 2>/dev/null; then
+        chmod 000 "${dest}"
+        printf '%s\t%s\t%s\n' "$(date -Is)" "${f}" "${sig}" >> "${QUAR}/index.tsv"
+        notify "Dangerous file removed" "“${name}” contains ${sig}. It was moved to quarantine, so it cannot run."
+    else
+        notify "Dangerous file found" "“${name}” contains ${sig}. Delete it: ROK OS could not move it."
+    fi
+}
+
+scan() { # scan FILE... → 0 clean, 1 found, 2 error
+    [[ $# -gt 0 ]] || return 0
+    # No virus list yet (first download still running): do not wake the scanner, it could not start
+    # and repeated attempts make systemd give up on its socket.
+    if ! compgen -G "/var/lib/clamav/main.c[lv]d" >/dev/null || ! compgen -G "/var/lib/clamav/daily.c[lv]d" >/dev/null; then
+        echo "rok-av-scan: virus list not downloaded yet" >&2
+        return 2
+    fi
+    touch "/run/rok-av/last-$(id -u)" 2>/dev/null || true
+    local out rc line path sig found=0
+    # First scan after a pause starts clamd, which loads the database (up to ~30 s).
+    out=$(clamdscan --fdpass --no-summary --infected --stdout -- "$@" 2>&1); rc=$?
+    while IFS= read -r line; do
+        [[ "${line}" == *" FOUND" ]] || continue
+        path=${line%%: *}; sig=${line#*: }; sig=${sig% FOUND}
+        quarantine "${path}" "${sig}"; found=1
+    done <<< "${out}"
+    (( found )) && return 1
+    (( rc == 0 )) && return 0
+    echo "rok-av-scan: ${out}" >&2
+    return 2
+}
+
+case "${1:-}" in
+--downloads)
+    [[ "${MODE}" == ondemand || "${MODE}" == realtime ]] || exit 0
+    dl=$(xdg-user-dir DOWNLOAD 2>/dev/null); [[ -n "${dl}" && "${dl}" != "${HOME}" ]] || dl="${HOME}/Downloads"
+    stamp="${STATE}/av-downloads.stamp"
+    [[ -e "${stamp}" ]] || touch -d '-10 minutes' "${stamp}"
+    next=$(mktemp "${STATE}/av-stamp.XXXXXX")
+    # -cnewer (change time): a finished download is often a renamed .part file, which keeps its old mtime.
+    mapfile -d '' files < <(find "${dl}" -maxdepth 3 -type f -cnewer "${stamp}" \
+        ! -name '*.part' ! -name '*.crdownload' ! -name '*.download' ! -name '*.tmp' -print0 2>/dev/null)
+    scan "${files[@]}"; rc=$?
+    if (( rc == 2 )); then
+        # Not checked (scanner not ready): keep the old stamp so these files are checked next time.
+        rm -f "${next}"; exit 0
+    fi
+    mv -f "${next}" "${stamp}"
+    exit 0
+    ;;
+--onaccess)
+    # clamonacc writes several lines per event; changes made while this runs do not re-trigger the
+    # path unit, so let the burst finish first.
+    sleep 2
+    seen="${STATE}/av-onaccess.seen"
+    total=$(wc -l < /run/rok-av/onaccess.log 2>/dev/null || echo 0)
+    done_lines=$(cat "${seen}" 2>/dev/null || echo 0)
+    (( total < done_lines )) && done_lines=0   # log was reset (reboot)
+    tail -n +"$((done_lines + 1))" /run/rok-av/onaccess.log 2>/dev/null | while IFS= read -r line; do
+        [[ "${line}" == *"${HOME}/"*" FOUND"* ]] || continue
+        path=${line#*"${HOME}/"}; path="${HOME}/${path%%: *}"
+        sig=${line##*: }; sig=${sig% FOUND}
+        notify "Dangerous file removed" "“$(basename "${path}")” contains ${sig}. It was moved to quarantine."
+    done
+    echo "${total}" > "${seen}"
+    ;;
+-h|--help|"")
+    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+*)
+    [[ "${MODE}" == ondemand || "${MODE}" == realtime ]] || exit 0
+    scan "$@"; exit $?
+    ;;
+esac

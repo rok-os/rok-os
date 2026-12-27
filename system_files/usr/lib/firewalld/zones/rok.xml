@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ROK OS default zone (replaces Fedora Workstation's, which opens TCP/UDP 1025-65535 inbound).
+     Only these can reach the PC from the network; each app listens only while it is open. -->
+<zone>
+  <short>ROK</short>
+  <description>Default for every network. Nothing on this PC can be reached from the network except: network discovery (printers, shared folders), KDE Connect (phone link) and Steam in-home streaming and LAN game transfer. Each of these works only while its app is open.</description>
+  <service name="dhcpv6-client"/>
+  <service name="mdns"/>
+  <service name="samba-client"/>
+  <service name="kdeconnect"/>
+  <service name="steam-streaming"/>
+  <service name="steam-lan-transfer"/>
+  <forward/>
+</zone>

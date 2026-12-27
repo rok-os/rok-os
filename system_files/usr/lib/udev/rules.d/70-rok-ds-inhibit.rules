@@ -1,0 +1,3 @@
+# ROK OS (2026-12-16): Bazzite's ds-inhibit (stops a PlayStation controller's touchpad acting as a mouse)
+# ran on every PC (~20 MB, as root). Start it only when a Sony controller (USB or Bluetooth) appears.
+ACTION=="add", SUBSYSTEM=="input", KERNEL=="input*", ATTR{id/vendor}=="054c", TAG+="systemd", ENV{SYSTEMD_WANTS}+="ds-inhibit.service"

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Open Disc Image
+Comment=Open an .iso file like a DVD and run its installer
+Exec=rok-iso %f
+Icon=media-optical
+NoDisplay=true
+MimeType=application/x-cd-image;application/x-iso9660-image;application/vnd.efi.iso;

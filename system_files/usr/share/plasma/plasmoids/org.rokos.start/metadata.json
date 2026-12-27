@@ -1,0 +1,15 @@
+{
+    "KPlugin": {
+        "Id": "org.rokos.start",
+        "Name": "ROK Start",
+        "Description": "Start menu: search, pinned apps, all apps and recent files",
+        "Icon": "rok-logo",
+        "Category": "Application Launchers",
+        "Authors": [{ "Name": "ROK IT Enterprise SRL" }],
+        "License": "GPL-3.0-or-later",
+        "Version": "1.0"
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-Provides": ["org.kde.plasma.launchermenu"]
+}

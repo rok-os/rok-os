@@ -1,0 +1,12 @@
+// ROK OS: "Device Security", "Updates" and "Work or school" may read their status without a password
+// (no secrets involved); every change (encryption, updates, joining or leaving a domain ...) still
+// needs an administrator password.
+polkit.addRule(function (action, subject) {
+    var cmd = action.lookup("command_line");
+    if (action.id == "org.rokos.security" &&
+        (cmd == "/usr/libexec/rok/rok-security-helper status" ||
+         cmd == "/usr/libexec/rok/rok-security-helper domain status") &&
+        subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

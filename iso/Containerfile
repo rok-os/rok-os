@@ -1,0 +1,9 @@
+# ROK OS live installer environment = the ISO's squashfs (built by tools/build-iso.sh).
+# Live only: installed PCs get the untouched ROK OS image (PAYLOAD_REF), never this one.
+ARG BASE=localhost/rok-os:testing
+FROM ${BASE}
+ARG TARGET_REF=ghcr.io/rok-os/rok-os:testing
+ARG PAYLOAD_REF=localhost/rok-os:testing
+COPY src /src
+RUN --mount=type=cache,target=/var/cache/libdnf5,id=rok-iso-dnf \
+    TARGET_REF="${TARGET_REF}" PAYLOAD_REF="${PAYLOAD_REF}" bash /src/build.sh && rm -rf /src

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# rok-gpupdate — Group Policy refresh for a ROK OS PC in an Active Directory domain (root).
+# Run by rok-gpupdate.timer (at start, then every 90 min ± 30 min, like Windows) and by `gpupdate`.
+#  1. machine Kerberos ticket from the keytab `realm join` made;
+#  2. samba-gpupdate applies the GPOs that apply to this computer: Samba's Linux extensions
+#     (Firefox / Chrome / Chromium policies, sudo rights, scripts, messages, certificates,
+#     firewall rules) + ours, rok_gp_ext ("ROK OS" administrative templates);
+#  3. rok-policy-apply makes the PC match the "ROK OS" settings.
+# Usage: rok-gpupdate [--force]      Log: journalctl -u rok-gpupdate
+set -uo pipefail
+export LC_ALL=C
+
+[[ -s /etc/krb5.keytab && -f /etc/samba/smb.conf ]] || { echo "rok-gpupdate: this PC is not in a domain"; exit 0; }
+
+CSE_GUID='{6B1E4A2C-5F3D-4E8A-9C71-2D0B8F4A7E15}'   # ROK OS extension (our own GUID)
+python3 - <<'PY'
+from samba.gp.gpclass import register_gp_extension, list_gp_extensions
+guid = '{6B1E4A2C-5F3D-4E8A-9C71-2D0B8F4A7E15}'
+if guid not in list_gp_extensions():
+    register_gp_extension(guid, 'rok_gp_ext', '/usr/lib/rok/gp/rok_gp_ext.py', machine=True, user=False)
+PY
+
+# Computer account ticket (sAMAccountName = short host name + $).
+export KRB5CCNAME=FILE:/run/rok-gpupdate.ccache
+principal="$(hostname -s | tr '[:lower:]' '[:upper:]')\$"
+if ! kinit -k -t /etc/krb5.keytab "${principal}" 2>/run/rok-gpupdate.err; then
+    echo "rok-gpupdate: no computer ticket ($(cat /run/rok-gpupdate.err)). Is the domain controller reachable?"
+    exit 1
+fi
+
+args=(--target=Computer)
+[[ "${1:-}" == --force ]] && args+=(--force)
+samba-gpupdate "${args[@]}" 2>&1 | grep -vE 'secrets\.ldb|deprecated' || true
+rc=${PIPESTATUS[0]}
+
+# Firefox is a Flatpak: it reads policies from its systemconfig extension, not from /etc.
+ff=/var/lib/flatpak/extension/org.mozilla.firefox.systemconfig/x86_64/stable/policies
+if [[ -s /etc/firefox/policies/policies.json ]]; then
+    mkdir -p "${ff}" && install -m 0644 /etc/firefox/policies/policies.json "${ff}/policies.json"
+else
+    rm -f "${ff}/policies.json"
+fi
+
+/usr/libexec/rok/rok-policy-apply
+date -Is > /var/lib/rok/gpo/last-refresh 2>/dev/null || true
+kdestroy -q 2>/dev/null || true
+exit "${rc}"

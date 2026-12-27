@@ -1,0 +1,9 @@
+# ROK Glass: blur behind panels and menus, a little extra colour from what is behind them.
+[AdaptiveTransparency]
+enabled=true
+
+[ContrastEffect]
+enabled=true
+contrast=0.25
+intensity=0.85
+saturation=1.6

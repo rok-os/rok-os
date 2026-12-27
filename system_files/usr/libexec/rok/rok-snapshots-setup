@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Automatic restore points of the user folders (/var/home) on btrfs, with snapper (Fedora package,
+# already in Bazzite, which ships no config). Runs once at boot until the config exists.
+#  - Hourly snapshots, kept: 12 hourly, 7 daily, 4 weekly. Each one costs only the space of files
+#    changed since; cleanup also deletes the oldest when free space drops under 20 % (FREE_LIMIT,
+#    ranges "min-max" make that cleanup allowed).
+#  - Game libraries and caches are separate subvolumes (rok-home-subvols, per user) and are not
+#    included, so game downloads and updates do not fill the disk with old copies.
+#  - Readable by each user only for their own files (snapshot keeps the original permissions).
+set -euo pipefail
+[[ "$(findmnt -no FSTYPE /var/home 2>/dev/null)" == btrfs ]] || { echo "/var/home is not btrfs: no restore points"; exit 0; }
+btrfs subvolume show /var/home >/dev/null 2>&1 || { echo "/var/home is not a btrfs subvolume: no restore points"; exit 0; }
+[[ -e /etc/snapper/configs/home ]] && exit 0
+
+snapper --no-dbus -c home create-config -t default /var/home
+snapper --no-dbus -c home set-config \
+    TIMELINE_CREATE=yes TIMELINE_CLEANUP=yes TIMELINE_MIN_AGE=1800 \
+    TIMELINE_LIMIT_HOURLY=2-12 TIMELINE_LIMIT_DAILY=2-7 TIMELINE_LIMIT_WEEKLY=0-4 \
+    TIMELINE_LIMIT_MONTHLY=0 TIMELINE_LIMIT_QUARTERLY=0 TIMELINE_LIMIT_YEARLY=0 \
+    NUMBER_CLEANUP=yes NUMBER_LIMIT=2-10 NUMBER_LIMIT_IMPORTANT=2-5 \
+    FREE_LIMIT=0.2 SPACE_LIMIT=0.5 EMPTY_PRE_POST_CLEANUP=yes
+# Users may enter the snapshot folder; inside, every file keeps its own permissions.
+chmod 0755 /var/home/.snapshots
+restorecon -R /var/home/.snapshots 2>/dev/null || true
+snapper --no-dbus -c home create -c timeline -d "First restore point"
+echo "Restore points for /var/home: on"

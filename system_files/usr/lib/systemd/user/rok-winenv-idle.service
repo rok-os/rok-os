@@ -1,0 +1,6 @@
+[Unit]
+Description=Stop the Windows Environment when no Windows program is open
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-winenv idle-check

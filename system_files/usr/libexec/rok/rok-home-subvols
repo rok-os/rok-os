@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Per user, at login: keep game libraries and caches out of the restore points (rok-snapshots-setup)
+# by making them their own btrfs subvolumes (snapshots do not go into nested subvolumes).
+# Creating a subvolume in your own folder needs no root. Existing game folders are left as they are.
+set -uo pipefail
+[[ "$(findmnt -no FSTYPE -T "${HOME}" 2>/dev/null)" == btrfs ]] || exit 0
+is_subvol() { [[ "$(stat -c %i "$1" 2>/dev/null)" == 256 ]]; }
+
+for d in "${HOME}/.local/share/Steam" "${HOME}/Games"; do
+    [[ -e "${d}" ]] && continue
+    mkdir -p "$(dirname "${d}")"
+    # A new subvolume has no SELinux label; restorecon (allowed for your own files) sets it.
+    btrfs subvolume create "${d}" >/dev/null && restorecon "${d}" 2>/dev/null; echo "subvolume ${d}"
+done
+
+# ~/.cache usually exists already: move its contents into a new subvolume (reflink = no copy).
+c="${HOME}/.cache"
+if [[ -d "${c}" ]] && ! is_subvol "${c}"; then
+    btrfs subvolume create "${c}.rok-new" >/dev/null &&
+        cp -a --reflink=always "${c}/." "${c}.rok-new/" 2>/dev/null
+    mv "${c}" "${c}.rok-old" && mv "${c}.rok-new" "${c}" && rm -rf "${c}.rok-old"
+    echo "subvolume ${c}"
+elif [[ ! -e "${c}" ]]; then
+    btrfs subvolume create "${c}" >/dev/null && restorecon "${c}" 2>/dev/null
+fi
+restorecon "${c}" 2>/dev/null
+exit 0

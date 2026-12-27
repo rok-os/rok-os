@@ -1,0 +1,164 @@
+#!/usr/bin/python3 -I
+# rok-formats — "Date and time formats", like Windows' Region > Additional settings > Date / Time:
+# the user types (or picks) the date and time patterns and sees a preview. Applied to the taskbar
+# clock (Plasma digital clock: custom date format, 12/24 h, seconds). Saved in ~/.config/rok/formats.
+# Patterns use the Windows/Qt letters: d dd ddd dddd, M MM MMM MMMM, yy yyyy, H HH h hh, mm, ss, AP.
+import json
+import os
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gio, Gtk  # noqa: E402
+
+APP_ID = "org.rokos.Formats"
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "rok", "formats")
+DATES = ["dd.MM.yyyy", "d.M.yyyy", "dd/MM/yyyy", "yyyy-MM-dd", "MM/dd/yyyy", "ddd, dd.MM.yyyy", "dddd, d MMMM yyyy", "d MMM yyyy"]
+TIMES = ["HH:mm", "HH:mm:ss", "h:mm AP", "h:mm:ss AP"]
+
+
+def preview(pattern):
+    """Render a Qt-style pattern for now (same letters the clock uses)."""
+    now = GLib.DateTime.new_now_local()
+    tokens = [("dddd", "%A"), ("ddd", "%a"), ("dd", "%d"), ("d", "%-d"), ("MMMM", "%B"), ("MMM", "%b"),
+              ("MM", "%m"), ("M", "%-m"), ("yyyy", "%Y"), ("yy", "%y"), ("HH", "%H"), ("H", "%-H"),
+              ("hh", "%I"), ("h", "%-I"), ("mm", "%M"), ("ss", "%S"), ("AP", "%p"), ("ap", "%P")]
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern[i] == "'":                      # 'literal text'
+            j = pattern.find("'", i + 1)
+            j = len(pattern) if j < 0 else j
+            out += pattern[i + 1:j]; i = j + 1; continue
+        for tok, fmt in tokens:
+            if pattern.startswith(tok, i):
+                out += now.format(fmt) or ""; i += len(tok); break
+        else:
+            out += pattern[i]; i += 1
+    return out
+
+
+def apply_clock(date_fmt, time_fmt):
+    h24 = 2 if "H" in time_fmt else 1
+    secs = 2 if "ss" in time_fmt else 0
+    script = (
+        "panels().forEach(function(p){p.widgets('org.kde.plasma.digitalclock').forEach(function(w){"
+        "w.currentConfigGroup=['Appearance'];"
+        "w.writeConfig('dateFormat','custom');"
+        f"w.writeConfig('customDateFormat',{json.dumps(date_fmt)});"
+        f"w.writeConfig('use24hFormat',{h24});"
+        f"w.writeConfig('showSeconds',{secs});"
+        "w.reloadConfig();});});"
+    )
+    for q in ("qdbus6", "qdbus"):
+        try:
+            r = subprocess.run([q, "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", script],
+                               capture_output=True, text=True, timeout=15)
+            if r.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
+
+
+def region_for(date_fmt):
+    """KDE apps (File Explorer, dialogs) take dates from a standard region only (Plasma has no custom
+    formats outside the clock). Pick the region whose short date has the same order and separator,
+    with English names where one exists. None: keep the current region."""
+    order = "".join(c for c in date_fmt if c in "dMy")
+    order = "".join(dict.fromkeys(order))  # "ddMMyyyy" -> "dMy"
+    sep = next((c for c in date_fmt if c in "./-"), "")
+    return {("dMy", "."): "ro_RO.UTF-8", ("dMy", "/"): "en_GB.UTF-8", ("Mdy", "/"): "en_US.UTF-8",
+            ("yMd", "-"): "en_CA.UTF-8", ("dMy", "-"): "en_GB.UTF-8"}.get((order, sep))
+
+
+def apply_region(date_fmt):
+    region = region_for(date_fmt)
+    if not region:
+        return None
+    try:
+        subprocess.run(["kwriteconfig6", "--file", "plasma-localerc", "--group", "Formats", "--key", "LC_TIME", region],
+                       check=True, timeout=10)
+        return region
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Date and time formats", default_width=560, default_height=440)
+        saved = {}
+        try:
+            with open(CONF) as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            pass
+        page = Adw.PreferencesPage()
+        group = Adw.PreferencesGroup(title="Formats",
+                                     description="Type your own format or pick one. d = day, M = month, y = year, "
+                                                 "H = hour (24 h), h = hour (12 h), m = minutes, s = seconds, AP = AM/PM.")
+        self.date = self.combo_row("Date", DATES, saved.get("date", "dd.MM.yyyy"))
+        self.time = self.combo_row("Time", TIMES, saved.get("time", "HH:mm"))
+        group.add(self.date[0]); group.add(self.time[0])
+        page.add(group)
+        prev = Adw.PreferencesGroup(title="Preview")
+        self.prev = Adw.ActionRow(title="", subtitle="On the taskbar clock (other apps show the same order)")
+        prev.add(self.prev)
+        page.add(prev)
+        self.status = Gtk.Label(margin_top=6, wrap=True)
+        apply = Gtk.Button(label="Apply", css_classes=["pill", "suggested-action"], halign=Gtk.Align.CENTER, margin_top=12)
+        apply.connect("clicked", self.on_apply)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        header = Adw.HeaderBar()
+        box.append(header); box.append(page); box.append(apply); box.append(self.status)
+        box.append(Gtk.Box(margin_bottom=16))
+        self.set_content(box)
+        self.update()
+
+    def combo_row(self, title, options, value):
+        row = Adw.ActionRow(title=title)
+        entry = Gtk.ComboBoxText.new_with_entry()
+        for o in options:
+            entry.append_text(o)
+        entry.get_child().set_text(value)
+        entry.set_valign(Gtk.Align.CENTER)
+        entry.connect("changed", lambda *_: self.update())
+        row.add_suffix(entry)
+        return row, entry
+
+    def values(self):
+        return self.date[1].get_child().get_text().strip(), self.time[1].get_child().get_text().strip()
+
+    def update(self):
+        d, t = self.values()
+        self.prev.set_title(f"{preview(t)}    {preview(d)}")
+
+    def on_apply(self, *_):
+        d, t = self.values()
+        if not d or not t:
+            self.status.set_text("Type a date and a time format.")
+            return
+        os.makedirs(os.path.dirname(CONF), exist_ok=True)
+        with open(CONF, "w") as f:
+            json.dump({"date": d, "time": t}, f)
+        ok = apply_clock(d, t)
+        region = apply_region(d)
+        msg = "Applied to the taskbar clock." if ok else "Saved. The taskbar clock is updated at the next sign-in."
+        if region:
+            msg += (" File Explorer and other apps use the same day/month/year order after you sign out "
+                    "and back in.")
+        self.status.set_text(msg)
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_activate(self):
+        (self.props.active_window or Window(self)).present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

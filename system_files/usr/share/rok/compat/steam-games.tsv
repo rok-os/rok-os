@@ -1,0 +1,11 @@
+# Steam games that need a setting to run well on ROK OS. Read by /usr/libexec/rok/rok-steam-setup
+# before Steam starts; each value is written once and never over a choice the user made.
+# Every other Windows game already runs with Proton Experimental (Steam Play for all titles).
+#
+# Columns (tab-separated): Steam app id <TAB> Proton (compat tool name, empty = default)
+#                          <TAB> launch options (empty = none) <TAB> game — reason / date tested
+# Compat tool names: proton_experimental, proton_9, proton_10, GE-Proton<version> (if installed).
+# Add a game only after it was tested on a real PC; record the test in docs/COMPAT.md.
+#
+1328670	proton_experimental		Mass Effect Legendary Edition — pinned: needs the EA app, which tracks Proton Experimental (to be tested on Alex's PC)
+17460	proton_experimental		Mass Effect (2008) — pinned to Proton Experimental (to be tested on Alex's PC)

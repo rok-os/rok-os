@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Game Stores
+GenericName=Install game stores
+Comment=Install Steam, Epic Games, GOG, Discord, Minecraft, Ubisoft Connect, EA app and Battle.net
+Exec=rok-welcome --games
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=discord;minecraft;steam;epic;gog;galaxy;ubisoft;uplay;ea;origin;battle.net;blizzard;heroic;lutris;games;

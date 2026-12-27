@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Service
+MimeType=all/allfiles;inode/directory;
+Actions=previousVersions;
+X-KDE-Priority=TopLevel
+X-KDE-Protocols=file
+
+[Desktop Action previousVersions]
+Name=Restore previous versions
+Icon=document-open-recent
+Exec=rok-versions %f

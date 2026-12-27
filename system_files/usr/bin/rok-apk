@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# rok-apk — install an Android app (.apk) on ROK OS. Double-click an .apk to use it.
+#
+# Uses Waydroid (in Bazzite) with the Android images built into ROK OS (LineageOS 20, no Google
+# apps), prepared on first boot. Android runs only while Android apps are open. Installed apps appear
+# in the Start menu and open as normal windows. Nothing is downloaded.
+#
+# Usage: rok-apk <file.apk>      rok-apk --setup      rok-apk --help
+set -uo pipefail
+
+APP="Android Apps"
+STATE="${XDG_STATE_HOME:-${HOME}/.local/state}/rok"
+LOG="${STATE}/rok-apk.log"
+HELPER=/usr/libexec/rok/rok-android-setup
+
+usage() {
+    cat <<'EOF'
+rok-apk — install an Android app on ROK OS
+
+  rok-apk app.apk      install an app (sets up Android the first time)
+  rok-apk --setup      set up Android without installing an app
+
+Apps open as normal windows and appear in the Start menu.
+Banking apps and apps that need Google Play services may not work.
+Log: ~/.local/state/rok/rok-apk.log
+EOF
+}
+
+gui() { [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] && command -v kdialog >/dev/null 2>&1; }
+say() { echo "rok-apk: $*" >&2; command -v notify-send >/dev/null 2>&1 && notify-send --app-name="${APP}" --icon=waydroid "${APP}" "$*" 2>/dev/null; return 0; }
+fail() {
+    echo "rok-apk: $*" >&2
+    if gui; then kdialog --title "${APP}" --error "$*" 2>/dev/null || true; fi
+    exit 1
+}
+
+is_ready() { [[ -f /var/lib/waydroid/waydroid.cfg ]] && [[ -e /var/lib/waydroid/images/system.img || -e /usr/share/waydroid-extra/images/system.img ]]; }
+
+setup() {
+    # Normal case: Android was prepared on first boot from the images built into ROK OS
+    # (rok-android-init.service), and a polkit rule lets this user start it without a password.
+    if is_ready; then
+        systemctl is-active --quiet waydroid-container.service && return 0
+        systemctl start waydroid-container.service >> "${LOG}" 2>&1 && return 0
+    fi
+    # Fallback (first-boot step failed): finish it as root; asks for the password.
+    say "Preparing Android apps..."
+    pkexec "${HELPER}" >> "${LOG}" 2>&1 || fail "Android apps could not be prepared. Details: ${LOG}"
+}
+
+running() { waydroid status 2>/dev/null | grep -q 'Session:.*RUNNING' && waydroid app list 2>/dev/null | grep -q 'packageName'; }
+
+start_session() {
+    running && return 0
+    # A session left over from a stopped container blocks a new one.
+    waydroid session stop >> "${LOG}" 2>&1 || true
+    # Own user unit, so Android keeps running after this installer (or a file manager) exits.
+    if ! systemd-run --user --quiet --collect --unit="rok-android-session-$$"             -E WAYLAND_DISPLAY -E DISPLAY -E XDG_RUNTIME_DIR             waydroid session start >> "${LOG}" 2>&1; then
+        (setsid waydroid session start >> "${LOG}" 2>&1 &)
+    fi
+    local _
+    for _ in $(seq 1 90); do
+        waydroid status 2>/dev/null | grep -q 'Session:.*RUNNING' && break
+        sleep 1
+    done
+    waydroid status 2>/dev/null | grep -q 'Session:.*RUNNING' || fail "Android did not start. Details: ${LOG}"
+    # Wait for Android's package manager (`waydroid shell` needs root; `app list` does not).
+    for _ in $(seq 1 120); do
+        waydroid app list 2>/dev/null | grep -q 'packageName' && break
+        sleep 1
+    done
+    waydroid app list 2>/dev/null | grep -q 'packageName' || fail "Android did not finish starting. Details: ${LOG}"
+    # Apps open as separate windows.
+    waydroid prop set persist.waydroid.multi_windows true >> "${LOG}" 2>&1 || true
+}
+
+main() {
+    case "${1:-}" in
+        ""|-h|--help) usage; exit 0 ;;
+    esac
+    command -v waydroid >/dev/null 2>&1 || fail "Android support (Waydroid) is missing from this system. Please report this with: rok-selftest"
+    mkdir -p "${STATE}"
+    echo "=== $(date -Is) $*" >> "${LOG}"
+
+    if [[ "$1" == "--setup" ]]; then setup; start_session; say "Android apps are ready."; exit 0; fi
+
+    local file _
+    file=$(realpath -- "$1" 2>/dev/null) || fail "File not found: $1"
+    [[ -f "${file}" ]] || fail "File not found: $1"
+    case "${file,,}" in *.apk) ;; *) fail "$(basename "${file}") is not an Android app (.apk). Split packages (.xapk, .apks) are not supported yet." ;; esac
+
+    setup
+    start_session
+    say "Installing $(basename "${file}")..."
+    local before after
+    before=$(waydroid app list 2>/dev/null | grep -c 'packageName')
+    waydroid app install "${file}" >> "${LOG}" 2>&1 || fail "$(basename "${file}") could not be installed. Details: ${LOG}"
+    # `app install` returns 0 even when Android refuses the app; check the app list grew.
+    for _ in $(seq 1 30); do
+        after=$(waydroid app list 2>/dev/null | grep -c 'packageName')
+        (( after > before )) && break
+        sleep 1
+    done
+    (( after > before )) || waydroid app list 2>/dev/null | grep -q "$(basename "${file}" .apk)"         || fail "$(basename "${file}") was not installed (already installed, or not made for this PC). Details: ${LOG}"
+    say "$(basename "${file}" .apk) is installed. Open it from the Start menu."
+}
+
+main "$@"

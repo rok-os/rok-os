@@ -1,0 +1,6 @@
+# "About this System" page (overrides Bazzite's).
+[General]
+LogoPath=/usr/share/rok/branding/logo.svg
+Name=ROK OS
+Website=https://rokit.ro
+Variant=Desktop

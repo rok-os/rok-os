@@ -1,0 +1,9 @@
+[Unit]
+Description=Notify about threats found by "Always on" virus protection
+ConditionPathExists=/etc/rok/antivirus-on
+
+[Path]
+PathModified=/run/rok-av/onaccess.log
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,10 @@
+// ROK OS: the person using this PC can start Android apps without a password.
+// Only "start" of waydroid-container.service, only for the active local session.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "waydroid-container.service" &&
+        action.lookup("verb") == "start" &&
+        subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

@@ -1,0 +1,45 @@
+---
+name: Lint
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: ShellCheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -x build_files/*.sh rok/rok-selftest/rok-selftest
+
+      - name: No secrets or Microsoft binaries in the repo
+        run: |
+          set -euo pipefail
+          if git ls-files | grep -Ei '(^|/)cosign\.key$|\.(exe|msi|dll|iso)$'; then
+            echo "Forbidden file committed (CLAUDE.md: secrets / Microsoft binaries)"; exit 1
+          fi
+
+      - name: Config files parse
+        run: |
+          set -euo pipefail
+          python3 -c "import json,glob; [json.load(open(f)) for f in glob.glob('system_files/**/*.json', recursive=True) + ['artwork/palette.json']]"
+          python3 - <<'PY'
+          import configparser, glob
+          for f in glob.glob("system_files/usr/share/color-schemes/*.colors"):
+              c = configparser.ConfigParser(strict=False, interpolation=None)
+              c.optionxform = str
+              c.read(f)
+              for g in ("Colors:Window", "Colors:View", "Colors:Selection", "General"):
+                  assert c.has_section(g), (f, g)
+          print("colour schemes ok")
+          PY

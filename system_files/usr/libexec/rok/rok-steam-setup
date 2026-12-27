@@ -1,0 +1,312 @@
+#!/usr/bin/python3 -I
+"""rok-steam-setup: Windows games in Steam work without any setting.
+
+Runs before Steam starts (hooked into Bazzite's /usr/bin/bazzite-steam by build_files/40-windows.sh,
+and from rok-install-apps when Steam is chosen in Welcome). Never while Steam runs: Steam rewrites its
+config files when it exits, so changes made then would be lost.
+
+1. Steam Play for all titles: config.vdf CompatToolMapping "0" = Proton Experimental. This is the
+   "Enable Steam Play for all other titles" switch in Steam > Settings > Compatibility. Without it a
+   Windows-only game (e.g. Mass Effect) shows "not available on your platform" and has no Install button.
+2. Known games (/usr/share/rok/compat/steam-games.tsv): a Proton version and/or launch options per
+   Steam app id, for games that need them.
+
+The user's own choices always win. Each setting is written once and remembered in
+~/.local/state/rok/steam-setup.json: if the user later turns Steam Play off, picks another Proton or
+changes a game's launch options, ROK OS does not put its value back.
+
+Options: --status  print the current state (used by rok-selftest), change nothing.
+Test hooks: ROK_STEAM_DIR (Steam folder), ROK_STEAM_GAMES (games table).
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+HOME = os.path.expanduser("~")
+STEAM = os.environ.get("ROK_STEAM_DIR") or os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "Steam")
+GAMES = os.environ.get("ROK_STEAM_GAMES") or "/usr/share/rok/compat/steam-games.tsv"
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"),
+                     "rok", "steam-setup.json")
+DEFAULT_TOOL = "proton_experimental"
+PRIORITY_DEFAULT = "75"    # what Steam itself writes for the global switch
+PRIORITY_GAME = "250"      # what Steam writes for a per-game choice
+
+
+# ---- Valve text KeyValues (VDF) ----------------------------------------------------------------
+# A node is a list of [key, value] pairs (order and duplicate keys kept); value is str or a node.
+
+def vdf_parse(text):
+    pos, n = 0, len(text)
+
+    def token():
+        nonlocal pos
+        while pos < n:
+            c = text[pos]
+            if c in " \t\r\n":
+                pos += 1
+            elif text.startswith("//", pos):
+                end = text.find("\n", pos)
+                pos = n if end < 0 else end + 1
+            else:
+                break
+        if pos >= n:
+            return None
+        c = text[pos]
+        if c in "{}":
+            pos += 1
+            return c
+        if c == '"':
+            pos += 1
+            out = []
+            while pos < n and text[pos] != '"':
+                if text[pos] == "\\" and pos + 1 < n:
+                    pos += 1
+                    out.append({"n": "\n", "t": "\t"}.get(text[pos], text[pos]))
+                else:
+                    out.append(text[pos])
+                pos += 1
+            pos += 1
+            return ("s", "".join(out))
+        start = pos   # unquoted token
+        while pos < n and text[pos] not in " \t\r\n{}\"":
+            pos += 1
+        return ("s", text[start:pos])
+
+    def block(top):
+        node = []
+        while True:
+            t = token()
+            if t is None:
+                if top:
+                    return node
+                raise ValueError("unexpected end of file")
+            if t == "}":
+                if top:
+                    raise ValueError("unexpected }")
+                return node
+            if t == "{":
+                raise ValueError("unexpected {")
+            v = token()
+            if v == "{":
+                node.append([t[1], block(False)])
+            elif isinstance(v, tuple):
+                node.append([t[1], v[1]])
+            else:
+                raise ValueError("missing value for " + t[1])
+    return block(True)
+
+
+def vdf_dump(node, depth=0):
+    def q(s):
+        return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    out, ind = [], "\t" * depth
+    for k, v in node:
+        if isinstance(v, list):
+            out.append(f"{ind}{q(k)}\n{ind}{{\n{vdf_dump(v, depth + 1)}{ind}}}\n")
+        else:
+            out.append(f"{ind}{q(k)}\t\t{q(v)}\n")
+    return "".join(out)
+
+
+def child(node, key, create=False):
+    """The sub-node named key (case-insensitive, as Steam reads it), created if asked."""
+    for kv in node:
+        if kv[0].lower() == key.lower() and isinstance(kv[1], list):
+            return kv[1]
+    if not create:
+        return None
+    new = []
+    node.append([key, new])
+    return new
+
+
+def value(node, key):
+    for k, v in node or []:
+        if k.lower() == key.lower() and isinstance(v, str):
+            return v
+    return None
+
+
+def set_value(node, key, val):
+    for kv in node:
+        if kv[0].lower() == key.lower() and isinstance(kv[1], str):
+            kv[1] = val
+            return
+    node.append([key, val])
+
+
+def path(node, keys, create=False):
+    for k in keys:
+        if node is None:
+            return None
+        node = child(node, k, create)
+    return node
+
+
+def load(file):
+    try:
+        with open(file, encoding="utf-8", errors="surrogateescape") as f:
+            return vdf_parse(f.read())
+    except FileNotFoundError:
+        return []
+
+
+def save(file, node):
+    os.makedirs(os.path.dirname(file), exist_ok=True)
+    backup = file + ".rok-backup"   # the user's file as it was before ROK OS first changed it
+    if os.path.exists(file) and not os.path.exists(backup):
+        with open(file, "rb") as src, open(backup, "wb") as dst:
+            dst.write(src.read())
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(file), prefix=".rok-")
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write(vdf_dump(node))
+    os.replace(tmp, file)
+
+
+# ---- ROK logic -------------------------------------------------------------------------------
+
+def steam_running():
+    for name in ("steam", "steamwebhelper"):
+        if subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", name],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            return True
+    return False
+
+
+def load_state():
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+    os.replace(STATE + ".tmp", STATE)
+
+
+def games_table():
+    """[(appid, tool, launch_options, note)] from the TSV (# comments, empty fields allowed)."""
+    rows = []
+    try:
+        with open(GAMES, encoding="utf-8") as f:
+            for line in f:
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                parts = (line.rstrip("\n").split("\t") + ["", "", "", ""])[:4]
+                if parts[0].strip().isdigit():
+                    rows.append(tuple(p.strip() for p in parts))
+    except OSError:
+        pass
+    return rows
+
+
+def mapping_node(cfg, create):
+    return path(cfg, ["InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping"], create)
+
+
+def set_tool(mapping, appid, tool, priority):
+    entry = child(mapping, appid, create=True)
+    set_value(entry, "name", tool)
+    if value(entry, "config") is None:
+        set_value(entry, "config", "")
+    set_value(entry, "priority", priority)
+
+
+def apply():
+    st = load_state()
+    st.setdefault("games", {})
+    cfg_file = os.path.join(STEAM, "config", "config.vdf")
+    cfg = load(cfg_file)
+    changed = False
+    mapping = mapping_node(cfg, create=True)
+
+    # 1. Steam Play for all titles, once. A mapping the user set (another tool) is left alone.
+    if not st.get("default_done"):
+        current = child(mapping, "0")
+        if current is None or not value(current, "name"):
+            set_tool(mapping, "0", DEFAULT_TOOL, PRIORITY_DEFAULT)
+            changed = True
+        st["default_done"] = True
+
+    # 2. Per-game Proton version, once per game, only where the user has not chosen one.
+    games = games_table()
+    for appid, tool, _opts, _note in games:
+        done = st["games"].setdefault(appid, {})
+        if tool and not done.get("tool"):
+            if child(mapping, appid) is None:
+                set_tool(mapping, appid, tool, PRIORITY_GAME)
+                changed = True
+            done["tool"] = tool
+
+    if changed:
+        save(cfg_file, cfg)
+
+    # 3. Per-game launch options, per Steam account (userdata/<id>/config/localconfig.vdf).
+    userdata = os.path.join(STEAM, "userdata")
+    for account in sorted(os.listdir(userdata)) if os.path.isdir(userdata) else []:
+        local_file = os.path.join(userdata, account, "config", "localconfig.vdf")
+        if not os.path.isfile(local_file):
+            continue
+        local = None
+        local_changed = False
+        for appid, _tool, opts, _note in games:
+            if not opts:
+                continue
+            done = st["games"].setdefault(appid, {})
+            if account in done.get("options_accounts", []):
+                continue
+            if local is None:
+                local = load(local_file)
+            apps = path(local, ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"], create=True)
+            app = child(apps, appid, create=True)
+            if not value(app, "LaunchOptions"):
+                set_value(app, "LaunchOptions", opts)
+                local_changed = True
+            done.setdefault("options_accounts", []).append(account)
+        if local_changed:
+            save(local_file, local)
+    save_state(st)
+
+
+def status():
+    cfg = load(os.path.join(STEAM, "config", "config.vdf"))
+    mapping = mapping_node(cfg, create=False)
+    entry = child(mapping, "0") if mapping is not None else None
+    tool = value(entry, "name") if entry is not None else None
+    if tool:
+        print(f"on ({tool})")
+    elif load_state().get("default_done"):
+        print("off (turned off by the user)")
+    elif not os.path.isdir(STEAM):
+        print("Steam not opened yet (Steam Play is set on first start)")
+    else:
+        print("off")
+
+
+def main():
+    if "--status" in sys.argv[1:]:
+        status()
+        return 0
+    # Game mode for Steam games (one watcher per user; it exits with Steam).
+    watch = "/usr/libexec/rok/rok-steam-games-watch"
+    if os.access(watch, os.X_OK) and "--no-watch" not in sys.argv[1:]:
+        subprocess.Popen([watch], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    if steam_running():
+        return 0
+    try:
+        apply()
+    except Exception as e:   # never stop Steam from opening
+        print(f"rok-steam-setup: {e}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

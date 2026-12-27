@@ -1,0 +1,911 @@
+#!/usr/bin/python3 -I
+"""rok-gog — GOG games on ROK OS, without a launcher to learn.
+
+Click "GOG" in Start: the GOG sign-in page opens (GOG's own page, inside this window), then your
+library. Install downloads the game, adds the Windows parts it needs (Visual C++, GOG's install
+script) and puts it in Start and on the desktop. Play starts it with Proton through rok-run (games
+folder, sandbox, game mode, umu-protonfixes fixes for that game).
+
+Back end: gogdl (Heroic Games Launcher's GOG downloader, GPL-3.0, /usr/libexec/rok/gogdl), the same
+steps Heroic runs (download, redistributables, script interpreter), without Heroic's window.
+
+Files: sign-in   ~/.config/rok/gog/auth.json (GOG tokens; only this user can read it)
+       games     ~/Games/GOG/<game>, Windows parts in ~/Games/GOG/.redist, ~/Games/GOG/.support
+       records   ~/.config/rok/gog/installed.json, covers ~/.local/share/rok/gog/covers
+
+  rok-gog               open the window
+  rok-gog --play <id>   start an installed game (Start-menu and desktop icons use this)
+  rok-gog --list        print the installed games (support)
+"""
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+GOGDL = os.environ.get("ROK_GOGDL") or "/usr/libexec/rok/gogdl"
+HOME = os.path.expanduser("~")
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "rok", "gog")
+AUTH = os.path.join(CONF, "auth.json")
+INSTALLED = os.path.join(CONF, "installed.json")
+MANIFESTS = os.path.join(CONF, "heroic_gogdl", "manifests")   # gogdl with GOGDL_CONFIG_PATH=CONF
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"))
+COVERS = os.path.join(DATA, "rok", "gog", "covers")
+MENU = os.path.join(DATA, "applications")
+# Everything Windows must see lives under ~/Games (the rok-run sandbox shows that folder).
+GAMES = os.path.realpath(os.path.join(HOME, "Games", "GOG"))
+REDIST = os.path.join(GAMES, ".redist")
+SUPPORT = os.path.join(GAMES, ".support")
+LOG = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "rok", "gog.log")
+
+CLIENT_ID = "46899977096215655"
+REDIRECT = "https://embed.gog.com/on_login_success"
+LOGIN_URL = ("https://auth.gog.com/auth?client_id=" + CLIENT_ID +
+             "&redirect_uri=" + urllib.parse.quote(REDIRECT + "?origin=client", safe="") +
+             "&response_type=code&layout=galaxy")
+LANG = "en-US"   # ROK OS is English; the game's own language menu still works
+UA = "ROK-OS-GOG/1.0"
+
+
+# ------------------------------------------------------------------------------------- helpers
+def log(*parts):
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + " ".join(str(p) for p in parts) + "\n")
+
+
+def gogdl_env():
+    env = dict(os.environ)
+    env["GOGDL_CONFIG_PATH"] = CONF
+    return env
+
+
+def gogdl(*args, timeout=600):
+    """Run gogdl, return (returncode, stdout). Logs go to the log file."""
+    os.makedirs(CONF, mode=0o700, exist_ok=True)
+    p = subprocess.run([GOGDL, "--auth-config-path", AUTH, *args], capture_output=True, text=True,
+                       env=gogdl_env(), timeout=timeout)
+    if p.stderr:
+        log("gogdl", args[0], p.stderr.strip()[-2000:])
+    return p.returncode, p.stdout
+
+
+def last_json(text):
+    for line in reversed(text.strip().splitlines()):
+        line = line.strip()
+        if line.startswith(("{", "[")):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+    return None
+
+
+def access_token():
+    """A valid GOG access token (gogdl refreshes it), or None when signed out."""
+    if not os.path.exists(AUTH):
+        return None
+    try:
+        _rc, out = gogdl("auth", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    data = last_json(out) or {}
+    if data.get("error") or not data.get("access_token"):
+        return None
+    try:
+        os.chmod(AUTH, 0o600)
+    except OSError:
+        pass
+    return data["access_token"]
+
+
+def http_json(url, token=None, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def library(token):
+    """Games the user owns: [{id, title, image, slug, windows, linux}] sorted by title."""
+    games, page, pages = [], 1, 1
+    while page <= pages:
+        data = http_json(f"https://embed.gog.com/account/getFilteredProducts?mediaType=1&sortBy=title&page={page}", token)
+        pages = int(data.get("totalPages") or 1)
+        for p in data.get("products", []):
+            works = p.get("worksOn") or {}
+            if p.get("isGame") is False:
+                continue
+            games.append({"id": str(p["id"]), "title": p.get("title") or str(p["id"]),
+                          "image": p.get("image") or "", "slug": p.get("slug") or "",
+                          "windows": bool(works.get("Windows")), "linux": bool(works.get("Linux"))})
+        page += 1
+    games.sort(key=lambda g: g["title"].lower())
+    return games
+
+
+def umu_id(game_id):
+    """umu-launcher's id for this GOG game, so umu-protonfixes applies its fixes (as Heroic does)."""
+    try:
+        data = http_json(f"https://umu.openwinecomponents.org/umu_api.php?store=gog&codename={game_id}", timeout=15)
+        if isinstance(data, list) and data and data[0].get("umu_id"):
+            return data[0]["umu_id"]
+    except (OSError, ValueError):
+        pass
+    return "umu-default"
+
+
+def load_installed():
+    try:
+        with open(INSTALLED, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_installed(data):
+    os.makedirs(CONF, mode=0o700, exist_ok=True)
+    tmp = INSTALLED + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, INSTALLED)
+
+
+def human(n):
+    n = float(n or 0)
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("bytes", "KB") else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def winpath(path):
+    return "Z:" + os.path.realpath(path).replace("/", "\\")
+
+
+def desktop_dir():
+    try:
+        d = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        d = ""
+    return d if d and d != HOME else os.path.join(HOME, "Desktop")
+
+
+def rok_run(cmd, cwd, extra_env=None, timeout=7200):
+    """Run a Windows command in the games folder with Proton (rok-run), wait for it."""
+    env = dict(os.environ)
+    env.update({"ROK_FORCE_GAME": "1", "ROK_RUN_RC": "1", "ROK_KEEP_CWD": "1", "ROK_NO_IMPORT": "1"})
+    env.update(extra_env or {})
+    log("rok-run", cwd, shlex.join(cmd))
+    try:
+        return subprocess.run(["rok-run", *cmd], cwd=cwd, env=env, timeout=timeout,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    except (OSError, subprocess.SubprocessError) as e:
+        log("rok-run failed", e)
+        return 1
+
+
+# --------------------------------------------------------------------------------- install steps
+class Cancelled(Exception):
+    pass
+
+
+def game_info(game_id):
+    rc, out = gogdl("info", game_id, "--platform", "windows", "--lang", LANG, "--with-dlcs", timeout=300)
+    info = last_json(out)
+    if rc != 0 or not isinstance(info, dict):
+        raise RuntimeError("GOG did not send the game's details. Check the internet connection and try again.")
+    size = info.get("size") or {}
+    lang = LANG if LANG in size else next((k for k in size if k != "*"), None)
+    total = {"download": 0, "disk": 0}
+    for key in ("*", lang):
+        if key and key in size:
+            total["download"] += size[key].get("download_size", 0)
+            total["disk"] += size[key].get("disk_size", 0)
+    for dlc in info.get("dlcs") or []:   # DLCs the user owns are installed too
+        dsize = dlc.get("size") or {}
+        for key in ("*", lang):
+            if key and key in dsize:
+                total["download"] += dsize[key].get("download_size", 0)
+                total["disk"] += dsize[key].get("disk_size", 0)
+    info["total"] = total
+    info["lang"] = lang or LANG
+    return info
+
+
+def download(game_id, info, progress, proc_holder):
+    """gogdl download with progress(fraction, text). Resumes an interrupted download."""
+    os.makedirs(GAMES, exist_ok=True)
+    cmd = [GOGDL, "--auth-config-path", AUTH, "download", game_id, "--platform", "windows",
+           "--path", GAMES, "--support", os.path.join(SUPPORT, game_id), "--lang", info["lang"],
+           "--with-dlcs"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         env=gogdl_env(), bufsize=1)
+    proc_holder["proc"] = p
+    tail = []
+    for line in p.stdout:
+        line = line.rstrip()
+        tail = (tail + [line])[-30:]
+        m = re.search(r"= Progress: ([\d.]+) (\d+)/(\d+)", line)
+        if m:
+            pct, done, total = float(m.group(1)), int(m.group(2)), int(m.group(3))
+            progress(pct / 100, f"Downloading… {pct:.0f}% ({human(done)} of {human(total)})")
+    p.wait()
+    proc_holder["proc"] = None
+    if proc_holder.get("cancel"):
+        raise Cancelled()
+    log("download", game_id, "rc", p.returncode, "\n".join(tail))
+    if p.returncode != 0:
+        if any("disk space" in t.lower() for t in tail):
+            raise RuntimeError("There is not enough free space on the disk for this game.")
+        raise RuntimeError("The download stopped. Click Install again to continue where it stopped.")
+
+
+def redist_ids(extra):
+    ids = {"ISI"}
+    for rec in load_installed().values():
+        ids.update(rec.get("dependencies") or [])
+    ids.update(extra or [])
+    return sorted(ids)
+
+
+def install_redist(ids, progress):
+    """Global Windows parts (__redist: Visual C++, DirectX, GOG's script interpreter), shared by games."""
+    progress(None, "Getting the Windows parts this game needs…")
+    os.makedirs(REDIST, exist_ok=True)
+    rc, _ = gogdl("redist", "--ids", ",".join(ids), "--path", REDIST, timeout=3600)
+    if rc != 0:
+        raise RuntimeError("The Windows parts the game needs could not be downloaded. Try Install again.")
+
+
+def run_setup(game_id, info, install_path, progress):
+    """What GOG Galaxy runs after a download: the game's install script, then its redistributables."""
+    try:
+        with open(os.path.join(MANIFESTS, game_id), encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        log("setup: no manifest for", game_id)
+        manifest = {}
+    lang_name = "English"
+    common = [f"/DIR={winpath(install_path)}", f"/Language={lang_name}", f"/LANG={lang_name}",
+              "/galaxyclient", f"/buildId={info.get('buildId', '')}", f"/versionName={info.get('versionName', '')}",
+              f"/lang-code={info['lang']}", "/nodesktopshorctut", "/nodesktopshortcut"]
+    support = os.path.join(SUPPORT, game_id)
+    progress(None, "Preparing the game for Windows… (the first game also downloads Proton, about 2 GB)")
+    if manifest.get("version") == 1:
+        for sc in (manifest.get("product") or {}).get("support_commands") or []:
+            if "English" in sc.get("languages", []) or "Neutral" in sc.get("languages", []):
+                exe = os.path.join(support, sc.get("gameID", ""), sc.get("executable", ""))
+                if os.path.isfile(exe):
+                    rok_run([exe, "/VERYSILENT", f"/DIR={winpath(install_path)}", "/Language=english",
+                             "/LANG=english", "/galaxyclient", "/nodesktopshortcut"], install_path)
+    elif manifest.get("scriptInterpreter"):
+        isi = os.path.join(REDIST, "__redist", "ISI", "scriptinterpreter.exe")
+        if os.path.isfile(isi):
+            for prod in manifest.get("products") or []:
+                if prod.get("productId") != game_id and prod.get("productId") not in (info.get("installed_dlcs") or []):
+                    continue
+                rok_run([isi, "/VERYSILENT", *common, f"/ProductId={prod['productId']}",
+                         f"/supportDir={winpath(support)}"], install_path)
+        else:
+            log("setup: script interpreter missing", isi)
+    else:
+        for prod in manifest.get("products") or []:
+            if prod.get("productId") != game_id or not prod.get("temp_executable"):
+                continue
+            exe = os.path.join(support, prod["productId"], prod["temp_executable"])
+            if os.path.isfile(exe):
+                rok_run([exe, "/VERYSILENT", *common, f"/ProductId={prod['productId']}"], install_path)
+    # Redistributables (Visual C++, DirectX, PhysX…) listed for the game.
+    deps = manifest.get("dependencies") or []
+    if manifest.get("version") == 1:
+        deps = [d["redist"] for d in (manifest.get("product") or {}).get("depots", []) if "redist" in d]
+    try:
+        with open(os.path.join(REDIST, ".gogdl-redist-manifest"), encoding="utf-8") as f:
+            repo = json.load(f)
+    except (OSError, ValueError):
+        repo = {}
+    for dep in deps:
+        depot = next((d for d in repo.get("depots", []) if d.get("dependencyId") == dep), None)
+        exe = (depot or {}).get("executable") or {}
+        if not exe.get("path"):
+            continue
+        progress(None, f"Installing {depot.get('readableName') or dep}…")
+        cmd = [os.path.join(REDIST, exe["path"].replace("\\", "/")), *shlex.split(exe.get("arguments") or "")]
+        if dep == "PHYSXLEGACY":
+            cmd = ["msiexec", "/i", *cmd, "/qb"]
+        if cmd[0] == "msiexec" or os.path.isfile(cmd[0]):
+            rok_run(cmd, REDIST)
+
+
+def make_icons(game, rec, on_desktop):
+    os.makedirs(MENU, exist_ok=True)
+    icon = rec.get("cover") or "input-gaming"
+    text = ("[Desktop Entry]\nType=Application\n"
+            f"Name={game['title']}\nComment=GOG game\n"
+            f"Exec=/usr/bin/rok-gog --play {game['id']}\nIcon={icon}\n"
+            "Categories=Game;\nStartupNotify=true\n")
+    menu = os.path.join(MENU, f"rok-gog-{game['id']}.desktop")
+    with open(menu, "w", encoding="utf-8") as f:
+        f.write(text)
+    rec["menu"] = menu
+    if on_desktop:
+        d = desktop_dir()
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, f"rok-gog-{game['id']}.desktop")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(path, 0o755)   # executable = trusted launcher in KDE
+        rec["desktop"] = path
+
+
+def install_game(game, on_desktop, progress, proc_holder):
+    gid = game["id"]
+    progress(None, "Asking GOG for the game's files…")
+    info = game_info(gid)
+    need = info["total"]["disk"]
+    free = shutil.disk_usage(os.path.dirname(GAMES) if os.path.isdir(os.path.dirname(GAMES)) else HOME).free
+    if need and free < need:
+        raise RuntimeError(f"{game['title']} needs {human(need)} of free space; the disk has {human(free)}.")
+    info["installed_dlcs"] = [str(d.get("id")) for d in info.get("dlcs") or []]
+    download(gid, info, progress, proc_holder)
+    install_path = os.path.join(GAMES, info.get("folder_name") or game["title"])
+    install_redist(redist_ids(info.get("dependencies")), progress)
+    run_setup(gid, info, install_path, progress)
+    rec = {"title": game["title"], "path": install_path, "platform": "windows", "lang": info["lang"],
+           "buildId": info.get("buildId"), "version": info.get("versionName"),
+           "dependencies": info.get("dependencies") or [], "dlcs": info["installed_dlcs"],
+           "umu_id": umu_id(gid), "cover": game.get("cover_path") or "", "installed": int(time.time())}
+    make_icons(game, rec, on_desktop)
+    data = load_installed()
+    data[gid] = rec
+    save_installed(data)
+    log("installed", gid, install_path)
+    return rec
+
+
+def uninstall_game(gid):
+    data = load_installed()
+    rec = data.pop(gid, None)
+    if not rec:
+        return
+    path = os.path.realpath(rec.get("path", ""))
+    if path.startswith(GAMES + os.sep) and os.path.isdir(path):   # never outside ~/Games/GOG
+        shutil.rmtree(path, ignore_errors=True)
+    shutil.rmtree(os.path.join(SUPPORT, gid), ignore_errors=True)
+    for key in ("menu", "desktop"):
+        if rec.get(key):
+            try:
+                os.remove(rec[key])
+            except OSError:
+                pass
+    try:
+        os.remove(os.path.join(MANIFESTS, gid))
+    except OSError:
+        pass
+    save_installed(data)
+    log("uninstalled", gid)
+
+
+def play(gid):
+    rec = load_installed().get(gid)
+    if not rec or not os.path.isdir(rec.get("path", "")):
+        subprocess.run(["notify-send", "--app-name=GOG", "--icon=input-gaming", "Game not found",
+                        "This game is not installed any more. Open GOG from the Start menu to install it."])
+        return 1
+    subprocess.Popen(["notify-send", "--app-name=GOG", "--icon=input-gaming", f"Starting {rec['title']}…",
+                      "The first start of a game can take a minute."],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    env = gogdl_env()
+    env.update({"ROK_FORCE_GAME": "1", "ROK_KEEP_CWD": "1", "ROK_NO_IMPORT": "1",
+                "ROK_GAMEID": rec.get("umu_id") or "umu-default", "ROK_STORE": "gog"})
+    log("play", gid, rec["path"])
+    # gogdl reads the game's own start task (exe, arguments, folder) and starts it through rok-run.
+    return subprocess.run([GOGDL, "--auth-config-path", AUTH, "launch", rec["path"], gid,
+                           "--platform", rec.get("platform", "windows"), "--wine", "/usr/bin/rok-run"],
+                          env=env).returncode
+
+
+# ---------------------------------------------------------------------------------------- window
+def gui():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    gi.require_version("WebKit", "6.0")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk, WebKit
+
+    TITLEBAR_CSS = "/usr/share/rok/gtk/titlebar.css"
+    CSS = b"""
+    .rok-card { padding: 0; border-radius: 12px; }
+    .rok-cover { border-radius: 12px 12px 0 0; }
+    .rok-card-title { font-weight: 600; }
+    .rok-glow { background: linear-gradient(90deg, #7369bf, #3fc1e0); min-height: 2px; }
+    """
+
+    class Card(Gtk.Box):
+        def __init__(self, win, game):
+            super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=260)
+            self.win, self.game = win, game
+            self.add_css_class("card")
+            self.add_css_class("rok-card")
+            self.pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, height_request=146, width_request=260)
+            self.pic.add_css_class("rok-cover")
+            self.append(self.pic)
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=10, margin_end=10,
+                            margin_bottom=10)
+            self.title = Gtk.Label(label=game["title"], xalign=0, ellipsize=3, max_width_chars=26)
+            self.title.add_css_class("rok-card-title")
+            inner.append(self.title)
+            self.status = Gtk.Label(xalign=0, wrap=True, max_width_chars=30)
+            self.status.add_css_class("dim-label")
+            self.status.add_css_class("caption")
+            inner.append(self.status)
+            self.bar = Gtk.ProgressBar(visible=False)
+            inner.append(self.bar)
+            row = Gtk.Box(spacing=6)
+            self.button = Gtk.Button(hexpand=True)
+            self.button.connect("clicked", self.on_button)
+            row.append(self.button)
+            self.more = Gtk.MenuButton(icon_name="view-more-symbolic", visible=False, tooltip_text="More")
+            menu = Gio.Menu()
+            menu.append("Open game folder", f"win.folder::{game['id']}")
+            menu.append("Uninstall", f"win.uninstall::{game['id']}")
+            self.more.set_menu_model(menu)
+            row.append(self.more)
+            inner.append(row)
+            self.append(inner)
+            self.refresh()
+
+        def refresh(self):
+            gid = self.game["id"]
+            job = self.win.jobs.get(gid)
+            installed = gid in self.win.installed
+            self.bar.set_visible(bool(job))
+            self.more.set_visible(installed and not job)
+            self.button.remove_css_class("suggested-action")
+            self.button.set_sensitive(True)
+            if job:
+                self.button.set_label("Cancel")
+                self.status.set_text(job.get("text", "Waiting…"))
+                if job.get("fraction") is None:
+                    self.bar.pulse()
+                else:
+                    self.bar.set_fraction(job["fraction"])
+            elif installed:
+                self.button.set_label("Play")
+                self.button.add_css_class("suggested-action")
+                self.status.set_text("Installed")
+            elif not self.game["windows"]:
+                self.button.set_label("Not available")
+                self.button.set_sensitive(False)
+                self.status.set_text("No Windows version of this game")
+            else:
+                self.button.set_label("Install")
+                self.status.set_text(self.win.errors.get(gid, ""))
+
+        def on_button(self, _b):
+            gid = self.game["id"]
+            if gid in self.win.jobs:
+                self.win.cancel(gid)
+            elif gid in self.win.installed:
+                subprocess.Popen(["/usr/bin/rok-gog", "--play", gid], start_new_session=True)
+            else:
+                self.win.ask_install(self.game)
+
+    class Window(Adw.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="GOG", default_width=1120, default_height=760)
+            self.app = app
+            self.games, self.cards, self.jobs, self.errors = [], {}, {}, {}
+            self.installed = load_installed()
+            self.queue = []
+            self.connect("close-request", self.on_close)
+            for name, cb in (("uninstall", self.ask_uninstall), ("folder", self.open_folder)):
+                act = Gio.SimpleAction.new(name, GLib.VariantType.new("s"))
+                act.connect("activate", lambda _a, v, cb=cb: cb(v.get_string()))
+                self.add_action(act)
+            signout = Gio.SimpleAction.new("signout", None)
+            signout.connect("activate", lambda *_: self.sign_out())
+            self.add_action(signout)
+            refresh = Gio.SimpleAction.new("refresh", None)
+            refresh.connect("activate", lambda *_: self.start())
+            self.add_action(refresh)
+
+            tv = Adw.ToolbarView()
+            self.header = Adw.HeaderBar()
+            self.search = Gtk.SearchEntry(placeholder_text="Search your games", width_chars=28, visible=False)
+            self.search.connect("search-changed", lambda *_: self.fill())
+            self.header.set_title_widget(self.search)
+            self.only_installed = Gtk.ToggleButton(label="Installed", visible=False,
+                                                   tooltip_text="Show only installed games")
+            self.only_installed.connect("toggled", lambda *_: self.fill())
+            self.header.pack_start(self.only_installed)
+            menu = Gio.Menu()
+            menu.append("Refresh library", "win.refresh")
+            menu.append("Sign out of GOG", "win.signout")
+            self.menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, visible=False)
+            self.header.pack_end(self.menu_btn)
+            tv.add_top_bar(self.header)
+            glow = Gtk.Box()
+            glow.add_css_class("rok-glow")
+            tv.add_top_bar(glow)
+            self.toasts = Adw.ToastOverlay()
+            self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+            self.toasts.set_child(self.stack)
+            tv.set_content(self.toasts)
+            self.set_content(tv)
+
+            # page: busy
+            self.busy_label = Gtk.Label(label="Opening your GOG library…")
+            busy = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, valign=Gtk.Align.CENTER)
+            busy.append(Gtk.Spinner(spinning=True, width_request=32, height_request=32))
+            busy.append(self.busy_label)
+            self.stack.add_named(busy, "busy")
+            # page: sign-in (GOG's own page; nothing is stored by the web view)
+            self.web = WebKit.WebView(network_session=WebKit.NetworkSession.new_ephemeral(), vexpand=True)
+            self.web.connect("decide-policy", self.on_policy)
+            self.web.connect("load-changed", self.on_load)
+            sign = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            note = Gtk.Label(label="Sign in with your GOG account to see your games. "
+                                   "ROK OS keeps only the sign-in key GOG gives back, on this PC.",
+                             wrap=True, margin_top=8, margin_bottom=8, margin_start=16, margin_end=16)
+            note.add_css_class("dim-label")
+            sign.append(note)
+            sign.append(self.web)
+            self.stack.add_named(sign, "signin")
+            # page: library
+            self.flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                                    column_spacing=16, row_spacing=16, max_children_per_line=8,
+                                    margin_top=18, margin_bottom=18, margin_start=18, margin_end=18,
+                                    valign=Gtk.Align.START)
+            self.stack.add_named(Gtk.ScrolledWindow(child=self.flow, vexpand=True,
+                                                    hscrollbar_policy=Gtk.PolicyType.NEVER), "library")
+            self.empty = Adw.StatusPage(icon_name="input-gaming-symbolic", title="No games yet",
+                                        description="Games you buy on GOG.com appear here.")
+            self.stack.add_named(self.empty, "empty")
+            GLib.timeout_add(250, self.pulse)
+            self.start()
+
+        # --- flow
+        def start(self):
+            self.stack.set_visible_child_name("busy")
+            self.busy_label.set_text("Opening your GOG library…")
+
+            def work():
+                token = access_token()
+                if not token:
+                    GLib.idle_add(self.show_signin)
+                    return
+                try:
+                    games = library(token)
+                except (OSError, ValueError, KeyError) as e:
+                    log("library failed", e)
+                    GLib.idle_add(self.offline)
+                    return
+                GLib.idle_add(self.show_library, games)
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_signin(self):
+            for w in (self.search, self.only_installed, self.menu_btn):
+                w.set_visible(False)
+            self.web.load_uri(LOGIN_URL)
+            self.stack.set_visible_child_name("signin")
+            return False
+
+        def offline(self):
+            self.installed = load_installed()
+            if self.installed:   # installed games still play without internet
+                games = [{"id": gid, "title": r["title"], "image": "", "slug": "", "windows": True,
+                          "linux": False, "cover_path": r.get("cover")} for gid, r in self.installed.items()]
+                self.toasts.add_toast(Adw.Toast(title="GOG cannot be reached. Showing your installed games."))
+                self.show_library(games)
+            else:
+                self.empty.set_title("GOG cannot be reached")
+                self.empty.set_description("Check the internet connection, then use Refresh library.")
+                self.menu_btn.set_visible(True)
+                self.stack.set_visible_child_name("empty")
+            return False
+
+        def code_from(self, uri):
+            if uri and uri.startswith(REDIRECT):
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(uri).query)
+                return (q.get("code") or [None])[0]
+            return None
+
+        def on_policy(self, _view, decision, kind):
+            if kind == WebKit.PolicyDecisionType.NAVIGATION_ACTION:
+                uri = decision.get_navigation_action().get_request().get_uri()
+                code = self.code_from(uri)
+                if code:
+                    decision.ignore()
+                    self.signed_in(code)
+                    return True
+            return False
+
+        def on_load(self, view, event):
+            code = self.code_from(view.get_uri())
+            if code:
+                view.stop_loading()
+                self.signed_in(code)
+            elif event == WebKit.LoadEvent.FINISHED:   # support: which page opened (no query, no code)
+                u = urllib.parse.urlparse(view.get_uri() or "")
+                log("sign-in page:", f"{u.scheme}://{u.netloc}{u.path}", "|", view.get_title() or "")
+
+        def signed_in(self, code):
+            if getattr(self, "_signing", False):
+                return
+            self._signing = True
+            self.stack.set_visible_child_name("busy")
+            self.busy_label.set_text("Signing in…")
+
+            def work():
+                rc, out = gogdl("auth", "--code", code, timeout=60)
+                ok = rc == 0 and not (last_json(out) or {}).get("error")
+                GLib.idle_add(self.after_signin, ok)
+            threading.Thread(target=work, daemon=True).start()
+
+        def after_signin(self, ok):
+            self._signing = False
+            if ok:
+                self.start()
+            else:
+                self.toasts.add_toast(Adw.Toast(title="Signing in did not work. Please try again."))
+                self.show_signin()
+            return False
+
+        def sign_out(self):
+            if self.jobs:
+                self.toasts.add_toast(Adw.Toast(title="Wait until the downloads finish, then sign out."))
+                return
+            try:
+                os.remove(AUTH)
+            except OSError:
+                pass
+            self.show_signin()
+
+        def show_library(self, games):
+            self.games = games
+            self.installed = load_installed()
+            for w in (self.search, self.only_installed, self.menu_btn):
+                w.set_visible(True)
+            self.fill()
+            for g in games:
+                self.load_cover(g)
+            return False
+
+        def fill(self):
+            while (child := self.flow.get_first_child()):
+                self.flow.remove(child)
+            q = self.search.get_text().strip().lower()
+            shown = [g for g in self.games if (not q or q in g["title"].lower()) and
+                     (not self.only_installed.get_active() or g["id"] in self.installed)]
+            # installed and downloading first, then A-Z
+            shown.sort(key=lambda g: (g["id"] not in self.installed and g["id"] not in self.jobs, g["title"].lower()))
+            self.cards = {}
+            for g in shown:
+                card = Card(self, g)
+                if g.get("cover_path") and os.path.exists(g["cover_path"]):
+                    card.pic.set_filename(g["cover_path"])
+                self.cards[g["id"]] = card
+                self.flow.append(card)
+            if shown:
+                self.stack.set_visible_child_name("library")
+            else:
+                self.empty.set_title("No games found" if (q or self.only_installed.get_active()) else "No games yet")
+                self.stack.set_visible_child_name("empty")
+
+        def load_cover(self, g):
+            if not g.get("image"):
+                return
+            os.makedirs(COVERS, exist_ok=True)
+            path = os.path.join(COVERS, f"{g['id']}.jpg")
+            g["cover_path"] = path
+            if os.path.exists(path):
+                return
+
+            def work():
+                for suffix in ("_392.jpg", ".jpg"):
+                    try:
+                        req = urllib.request.Request("https:" + g["image"] + suffix, headers={"User-Agent": UA})
+                        with urllib.request.urlopen(req, timeout=20) as r:
+                            data = r.read()
+                        with open(path + ".tmp", "wb") as f:
+                            f.write(data)
+                        os.replace(path + ".tmp", path)
+                        GLib.idle_add(self.cover_ready, g["id"], path)
+                        return
+                    except OSError:
+                        continue
+            threading.Thread(target=work, daemon=True).start()
+
+        def cover_ready(self, gid, path):
+            card = self.cards.get(gid)
+            if card:
+                card.pic.set_filename(path)
+            return False
+
+        def pulse(self):
+            for gid, job in self.jobs.items():
+                card = self.cards.get(gid)
+                if card and job.get("fraction") is None:
+                    card.bar.pulse()
+            return True
+
+        # --- install
+        def ask_install(self, game):
+            d = Adw.AlertDialog(heading=f"Install {game['title']}?",
+                                body="ROK OS downloads the game from GOG, adds the Windows parts it needs and puts "
+                                     "it in Start. Games are stored in the Games folder of your Home.")
+            desk = Gtk.CheckButton(label="Put an icon on the desktop", active=True)
+            d.set_extra_child(desk)
+            d.add_response("cancel", "Cancel")
+            d.add_response("install", "Install")
+            d.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+            d.set_default_response("install")
+            d.connect("response", lambda _d, r: r == "install" and self.enqueue(game, desk.get_active()))
+            d.present(self)
+
+        def enqueue(self, game, on_desktop):
+            self.errors.pop(game["id"], None)
+            self.jobs[game["id"]] = {"text": "Waiting for the other download…", "fraction": None,
+                                     "desktop": on_desktop, "game": game}
+            self.queue.append(game["id"])
+            if len(self.queue) == 1:
+                self.app.hold()
+                self.next_job()
+            self.update(game["id"])
+
+        def next_job(self):
+            if not self.queue:
+                self.app.release()
+                return
+            gid = self.queue[0]
+            job = self.jobs[gid]
+
+            def progress(fraction, text):
+                job["fraction"], job["text"] = fraction, text
+                GLib.idle_add(self.update, gid)
+
+            def work():
+                err = None
+                try:
+                    install_game(job["game"], job["desktop"], progress, job)
+                except Cancelled:
+                    err = "cancelled"
+                except Exception as e:   # shown on the card; details in the log
+                    log("install failed", gid, repr(e))
+                    err = str(e) or "The installation did not finish."
+                GLib.idle_add(self.job_done, gid, err)
+            threading.Thread(target=work, daemon=True).start()
+
+        def job_done(self, gid, err):
+            job = self.jobs.pop(gid, {})
+            if gid in self.queue:
+                self.queue.remove(gid)
+            self.installed = load_installed()
+            title = job.get("game", {}).get("title", "The game")
+            if err == "cancelled":
+                self.toasts.add_toast(Adw.Toast(title=f"{title}: download stopped. Install continues where it stopped."))
+            elif err:
+                self.errors[gid] = err
+                self.notify(f"{title} was not installed", err)
+            else:
+                self.notify(f"{title} is ready", "Play it from here, from Start or from the desktop.")
+            self.fill()
+            self.next_job()
+            return False
+
+        def cancel(self, gid):
+            job = self.jobs.get(gid)
+            if not job:
+                return
+            if gid != (self.queue[0] if self.queue else None):   # still waiting: just drop it
+                self.queue.remove(gid)
+                self.jobs.pop(gid, None)
+                self.update(gid)
+                return
+            job["cancel"] = True
+            proc = job.get("proc")
+            if proc:
+                proc.terminate()
+            else:
+                self.toasts.add_toast(Adw.Toast(title="This step cannot be stopped; it ends in a moment."))
+
+        def update(self, gid):
+            card = self.cards.get(gid)
+            if card:
+                card.refresh()
+            return False
+
+        def notify(self, title, body):
+            n = Gio.Notification.new(title)
+            n.set_body(body)
+            self.app.send_notification(None, n)
+            self.toasts.add_toast(Adw.Toast(title=title))
+
+        # --- installed games
+        def ask_uninstall(self, gid):
+            rec = self.installed.get(gid)
+            if not rec:
+                return
+            d = Adw.AlertDialog(heading=f"Uninstall {rec['title']}?",
+                                body="The game's files are removed. Saved games in your Windows folder are kept.")
+            d.add_response("cancel", "Cancel")
+            d.add_response("uninstall", "Uninstall")
+            d.set_response_appearance("uninstall", Adw.ResponseAppearance.DESTRUCTIVE)
+            d.connect("response", lambda _d, r: r == "uninstall" and self.uninstall(gid))
+            d.present(self)
+
+        def uninstall(self, gid):
+            title = self.installed.get(gid, {}).get("title", "The game")
+
+            def work():
+                uninstall_game(gid)
+                GLib.idle_add(self.after_uninstall, title)
+            threading.Thread(target=work, daemon=True).start()
+
+        def after_uninstall(self, title):
+            self.installed = load_installed()
+            self.toasts.add_toast(Adw.Toast(title=f"{title} was uninstalled."))
+            self.fill()
+            return False
+
+        def open_folder(self, gid):
+            rec = self.installed.get(gid)
+            if rec:
+                Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(rec["path"], None), None)
+
+        def on_close(self, *_):
+            if self.jobs:   # downloads keep going; the window comes back from Start
+                self.set_visible(False)
+                self.notify("GOG keeps downloading", "Open GOG from Start to see the progress.")
+                return True
+            return False
+
+    class App(Adw.Application):
+        def __init__(self):
+            super().__init__(application_id="org.rokos.GOG", flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+            self.connect("startup", self.on_startup)
+
+        def on_startup(self, *_):
+            display = Gdk.Display.get_default()
+            if display is not None:
+                css = Gtk.CssProvider()
+                css.load_from_data(CSS, -1)
+                Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+                if os.path.exists(TITLEBAR_CSS):
+                    t = Gtk.CssProvider()
+                    t.load_from_path(TITLEBAR_CSS)
+                    Gtk.StyleContext.add_provider_for_display(display, t, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
+
+        def do_activate(self):
+            win = self.props.active_window or next(iter(self.get_windows()), None) or Window(self)
+            win.set_visible(True)
+            win.present()
+
+    return App().run([sys.argv[0]])
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["--play"] and len(args) == 2:
+        return play(args[1])
+    if args[:1] == ["--list"]:
+        for gid, rec in load_installed().items():
+            print(f"{gid}\t{rec['title']}\t{rec['path']}\t{rec.get('umu_id')}")
+        return 0
+    if args[:1] in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0
+    return gui()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

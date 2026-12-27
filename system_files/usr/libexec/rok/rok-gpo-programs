@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# rok-gpo-programs — install the Windows programs the company's Group Policy assigns
+# ("ROK OS > Programs > Windows programs"), for the signed-in user, once each, with rok-run
+# (Proton, sandbox, virus check; .msi silently with /qn). rok-policy-apply copies the files to
+# /var/lib/rok/gpo/programs; this runs at sign-in and whenever that list changes.
+set -uo pipefail
+# One at a time (sign-in and the list watcher can start together).
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/rok-gpo-programs.lock"; flock 9
+DIR=/var/lib/rok/gpo/programs
+[[ -s "${DIR}/list" ]] || exit 0
+STATE="${XDG_STATE_HOME:-${HOME}/.local/state}/rok"; mkdir -p "${STATE}"
+DONE="${STATE}/gpo-installed"; touch "${DONE}"
+BS='\'
+CR=$'\r'
+while IFS= read -r name; do
+    [[ -n "${name}" && -f "${DIR}/${name}" ]] || continue
+    grep -qxF "${name}" "${DONE}" && continue
+    notify-send --app-name="Work or school" --icon=system-software-install \
+        "Installing a program from your company" "${name}" 2>/dev/null || true
+    # Twice at most: the very first Windows program also creates the Windows folder, and an
+    # installer started while that is still settling can fail once.
+    # .msi: success is read from msiexec's own log (as Windows reports it), not from exit codes.
+    # (inside the Windows folder: the sandbox shows programs only that and the user folders)
+    msilog="${ROK_WINEPREFIX:-${HOME}/.local/share/rok/windows}/rok-gpo-${name}.log"
+    rc=1
+    for attempt in 1 2; do
+        case "${name,,}" in
+            *.msi)
+                mkdir -p "$(dirname "${msilog}")"; rm -f "${msilog}"
+                ROK_RUN_RC=1 rok-run "${DIR}/${name}" /qn /l*v "Z:${msilog//\//${BS}}"
+                # Windows writes UTF-16 ("Installation completed successfully"), Wine plain text
+                # ("Action ended …: INSTALL. Return value 1." — 1 means success).
+                # (read into a variable first: with pipefail, grep -q ending the pipe early fails it)
+                logtext=$({ cat "${msilog}"; iconv -f UTF-16LE -t UTF-8 "${msilog}"; } 2>/dev/null | tr -d "${CR}")
+                if grep -aqE '(Installation|Configuration) (completed successfully|success or error status: 0)|: INSTALL\. Return value 1\.' <<<"${logtext}"; then
+                    rc=0
+                else
+                    rc=1
+                fi ;;
+            *)  ROK_RUN_RC=1 rok-run "${DIR}/${name}"; rc=$? ;;
+        esac
+        # 0 = done; 3010 / 1641 = done, restart wanted (194 / 105 once cut to 8 bits by Linux).
+        case ${rc} in 0|3010|1641|194|105) break ;; esac
+        [[ ${attempt} == 1 ]] && sleep 15
+    done
+    case ${rc} in
+        0|3010|1641|194|105) echo "${name}" >> "${DONE}" ;;
+        *) notify-send --app-name="Work or school" --icon=dialog-warning \
+               "A company program was not installed" \
+               "${name}. It is tried again at the next sign-in." 2>/dev/null || true ;;
+    esac
+done < "${DIR}/list"
+exit 0

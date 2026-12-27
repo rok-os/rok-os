@@ -1,0 +1,1033 @@
+#!/usr/bin/python3 -I
+# rok-install — "Install" window for downloaded Linux programs, as easy as a Windows setup:
+# double-click the file, read what it is, click Install, find it in Start and on the desktop.
+#   .AppImage      → ~/Applications, menu entry + desktop icon (no system change)
+#   .rpm           → a Fedora app box (Distrobox container "rok-fedora"), app exported to the menu
+#   .deb           → an Ubuntu app box ("rok-ubuntu"), app exported to the menu
+#   .sh / .run     → runs in a terminal window after a clear warning
+# The host system is never changed (atomic image, updates never break). Before installing, the
+# same app from Flathub is offered when there is one: it updates by itself.
+# Every install is recorded in ~/.local/share/rok/linux-apps/<id>.json; opening the same file again
+# offers Open / Remove.  `rok-install --remove <id>` removes one.
+import glob
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gio, Gtk  # noqa: E402
+
+APP_ID = "org.rokos.Install"
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")))
+RECORDS = os.path.join(DATA, "rok", "linux-apps")
+APPS_DIR = os.path.expanduser("~/Applications")
+MENU_DIR = os.path.join(DATA, "applications")
+ICON_DIR = os.path.join(DATA, "icons", "hicolor", "256x256", "apps")
+BOXES = {
+    # kind: (container name, image, install command inside, friendly name, first-time download)
+    "rpm": ("rok-fedora", "registry.fedoraproject.org/fedora-toolbox:{fedora}", "sudo dnf -y install {file}",
+            "Fedora app box", "about 350 MB"),
+    "arch": ("rok-arch", "quay.io/toolbx/arch-toolbox:latest",
+             "sudo pacman -Syu --noconfirm && sudo pacman -U --noconfirm {file}",
+             "Arch app box", "about 500 MB"),
+    "deb": ("rok-ubuntu", "quay.io/toolbx/ubuntu-toolbox:24.04", "sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get -y install {file}",
+            "Ubuntu app box", "about 400 MB"),
+}
+
+
+def desktop_dir():
+    try:
+        d = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        d = ""
+    return d if d and d != os.path.expanduser("~") else os.path.expanduser("~/Desktop")
+
+
+def human(n):
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "app"
+
+
+# ----------------------------------------------------------------------------- reading packages
+def kind_of(path):
+    low = path.lower()
+    if low.endswith(".appimage"):
+        return "appimage"
+    if low.endswith(".rpm"):
+        return "rpm"
+    if low.endswith(".deb"):
+        return "deb"
+    if low.endswith((".sh", ".run", ".bin")):
+        return "script"
+    if low.endswith(".dmg"):
+        return "mac"
+    if low.endswith(".flatpakref"):
+        return "flatpakref"
+    if low.endswith(".flatpak"):
+        return "flatpak"
+    if low.endswith(".snap"):
+        return "snap"
+    if re.search(r"\.pkg\.tar\.(zst|xz|gz)$", low):
+        return "arch"
+    if re.search(r"\.(tar\.(gz|xz|bz2|zst)|tgz|txz|tbz2)$", low):
+        return "archive" if archive_program(path) else "plain-archive"
+    with open(path, "rb") as f:
+        head = f.read(16)
+    if head[:4] == b"\xed\xab\xee\xdb":
+        return "rpm"
+    if head[:8] == b"!<arch>\n":
+        return "deb"
+    if head[:4] == b"\x7fELF" and head[8:11] == b"AI\x02":
+        return "appimage"
+    return None
+
+
+def rpm_info(path):
+    fmt = "%{NAME}\n%{VERSION}\n%{SUMMARY}\n%{VENDOR}\n%{PACKAGER}\n%{SIZE}\n%{URL}\n"
+    out = subprocess.run(["rpm", "-qp", "--nosignature", "--nodigest", "--queryformat", fmt, path],
+                         capture_output=True, text=True, timeout=30).stdout.split("\n")
+    out += [""] * 7
+    name, ver, summary, vendor, packager, size, url = out[:7]
+    files = subprocess.run(["rpm", "-qlp", "--nosignature", "--nodigest", path],
+                           capture_output=True, text=True, timeout=30).stdout.split("\n")
+    pub = vendor if vendor and vendor != "(none)" else (packager if packager != "(none)" else "")
+    return {"name": name, "version": ver, "summary": summary, "publisher": pub,
+            "size": int(size) if size.isdigit() else 0, "url": url if url != "(none)" else "",
+            "desktop": [f for f in files if re.match(r"^/usr/share/applications/[^/]+\.desktop$", f)]}
+
+
+def deb_members(path):
+    """Read the members of a .deb (an 'ar' archive) without dpkg."""
+    with open(path, "rb") as f:
+        if f.read(8) != b"!<arch>\n":
+            raise ValueError("not a .deb file")
+        while True:
+            hdr = f.read(60)
+            if len(hdr) < 60:
+                return
+            name = hdr[:16].decode().strip().rstrip("/")
+            size = int(hdr[48:58].decode().strip())
+            data = f.read(size)
+            if size % 2:
+                f.read(1)
+            yield name, data
+
+
+def deb_info(path):
+    control, files = "", []
+    for name, data in deb_members(path):
+        if name.startswith(("control.tar", "data.tar")):
+            mode = "r:zst" if name.endswith(".zst") else "r:*"
+            with tarfile.open(fileobj=io.BytesIO(data), mode=mode) as t:
+                if name.startswith("control.tar"):
+                    m = t.extractfile("./control") or t.extractfile("control")
+                    control = m.read().decode(errors="replace") if m else ""
+                else:
+                    files = [n.lstrip(".") for n in t.getnames()]
+    fields = {}
+    for line in control.splitlines():
+        if line[:1] not in (" ", "\t") and ":" in line:
+            k, v = line.split(":", 1)
+            fields[k.strip()] = v.strip()
+    size = fields.get("Installed-Size", "0")
+    return {"name": fields.get("Package", ""), "version": fields.get("Version", ""),
+            "summary": fields.get("Description", ""), "publisher": fields.get("Maintainer", ""),
+            "size": int(size) * 1024 if size.isdigit() else 0, "url": fields.get("Homepage", ""),
+            "desktop": [f for f in files if re.match(r"^/usr/share/applications/[^/]+\.desktop$", f)]}
+
+
+def flatpakref_info(path):
+    kf = GLib.KeyFile()
+    kf.load_from_file(path, GLib.KeyFileFlags.NONE)
+
+    def get(key):
+        try:
+            return kf.get_string("Flatpak Ref", key)
+        except GLib.Error:
+            return ""
+    url = get("Url")
+    host = GLib.Uri.parse(url, GLib.UriFlags.NONE).get_host() if url else ""
+    title = get("Title")
+    if not title or title == get("Name") or title.startswith(get("Name") + " "):
+        # Flathub's files say "org.gnome.Mines from flathub": use the catalogue's real name.
+        hit = flathub_match("", [get("Name")])
+        title = hit[1] if hit else get("Name").split(".")[-1]
+    return {"name": title, "version": "", "summary": get("Comment") or get("Description"),
+            "publisher": "", "size": 0, "url": get("Homepage"), "desktop": [get("Name") + ".desktop"],
+            "app_id": get("Name"), "source": host, "runtime": get("IsRuntime").lower() == "true"}
+
+
+def arch_info(path):
+    fields, files = {}, []
+    with tarfile.open(path, "r:zst" if path.lower().endswith(".zst") else "r:*") as t:
+        for m in t.getmembers():
+            if m.name == ".PKGINFO":
+                for line in t.extractfile(m).read().decode(errors="replace").splitlines():
+                    if " = " in line and not line.startswith("#"):
+                        k, v = line.split(" = ", 1)
+                        fields.setdefault(k, v)
+            else:
+                files.append("/" + m.name.lstrip("./"))
+    size = fields.get("size", "0")
+    return {"name": fields.get("pkgname", ""), "version": fields.get("pkgver", ""),
+            "summary": fields.get("pkgdesc", ""), "publisher": fields.get("packager", ""),
+            "size": int(size) if size.isdigit() else 0, "url": fields.get("url", ""),
+            "desktop": [f for f in files if re.match(r"^/usr/share/applications/[^/]+\.desktop$", f)]}
+
+
+def snap_meta(path):
+    """name, version, summary and the first app command of a .snap (read with unsquashfs; nothing runs)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run(["unsquashfs", "-q", "-n", "-d", os.path.join(tmp, "x"), path, "meta/snap.yaml"],
+                       capture_output=True, timeout=60)
+        try:
+            with open(os.path.join(tmp, "x", "meta", "snap.yaml"), errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return {}
+    meta, app, in_apps = {}, {}, False
+    for line in text.splitlines():
+        if re.match(r"^\S", line):
+            in_apps = line.startswith("apps:")
+            k, _, v = line.partition(":")
+            if not in_apps:
+                meta.setdefault(k.strip(), v.strip().strip("'\""))
+        elif in_apps:
+            m = re.match(r"^  (\S[^:]*):\s*$", line)
+            if m and "name" not in app:
+                app["name"] = m.group(1)
+            m = re.match(r"^    command:\s*(.+)$", line)
+            if m and "command" not in app:
+                app["command"] = m.group(1).strip().strip("'\"")
+    meta["app"] = app
+    return meta
+
+
+def snap_info(path):
+    m = snap_meta(path)
+    return {"name": m.get("title") or m.get("name") or other_info(path)["name"], "version": m.get("version", ""),
+            "summary": m.get("summary", ""), "publisher": "", "size": os.path.getsize(path), "url": "",
+            "desktop": [], "snap": m}
+
+
+def archive_members(path):
+    mode = "r:zst" if path.lower().endswith(".zst") else "r:*"
+    with tarfile.open(path, mode) as t:
+        return [m for m in t.getmembers()]
+
+
+def archive_program(path):
+    """The program inside a .tar.gz (Discord, Firefox, many games): (exe, desktop, icon) paths inside
+    the archive, or None when it is just an archive of files."""
+    try:
+        members = archive_members(path)
+    except (OSError, tarfile.TarError, ValueError):
+        return None
+    files = {m.name.lstrip("./"): m for m in members if m.isfile()}
+    desktop = next((n for n in files if n.endswith(".desktop") and n.count("/") <= 2), None)
+    tops = {n.split("/")[0] for n in files}
+    exe = None
+    for n, m in files.items():
+        parts = n.split("/")
+        # An executable file named like its folder: Discord/Discord, firefox/firefox, Telegram/Telegram
+        if m.mode & 0o111 and len(parts) == 2 and parts[1].lower() in (parts[0].lower(),
+                                                                       parts[0].lower().replace("-", "")):
+            exe = n
+            break
+    if not exe and desktop:
+        exe = next((n for n, m in files.items() if m.mode & 0o111 and n.count("/") <= 2
+                    and not n.endswith((".so", ".sh", ".py"))), None)
+    if not exe:
+        # No main folder: the program sits at the top with its data/ and lib/ (LocalSend, Flutter apps).
+        exe = next((n for n, m in files.items() if m.mode & 0o111 and "/" not in n
+                    and not re.search(r"\.(so[.\d]*|sh|py|txt|md)$", n)), None)
+        if exe and len(tops) > 8:
+            exe = None
+    elif len(tops) > 3:
+        return None
+    if not exe:
+        return None
+    base = os.path.splitext(os.path.basename(exe))[0].lower()
+    icons = [n for n in files if n.lower().endswith((".png", ".svg"))]
+    icon = (next((n for n in icons if base in os.path.basename(n).lower() and ("256" in n or "512" in n)), None)
+            or next((n for n in icons if base in os.path.basename(n).lower()), None)
+            or next((n for n in icons if n.count("/") <= 2), None))
+    return exe, desktop, icon
+
+
+def archive_info(path):
+    exe, desktop, _ = archive_program(path)
+    name = exe.split("/")[0] if "/" in exe else other_info(path)["name"]
+    return {"name": name, "version": "", "summary": "", "publisher": "", "url": "", "desktop": [],
+            "size": sum(m.size for m in archive_members(path))}
+
+
+def other_info(path):
+    """.snap / .pkg.tar.zst / .dmg / .flatpak: the program name from the file name (spotify_1.2_amd64.snap)."""
+    base = re.sub(r"(\.pkg)?\.(snap|dmg|flatpak|sh|run|bin|tar\.(zst|xz|gz))$", "", os.path.basename(path), flags=re.I)
+    name = re.split(r"[-_ ](v?\d[\w.]*|x86_64|amd64|linux)", base, maxsplit=1)[0] or base
+    return {"name": name.replace("_", " "), "version": "", "summary": "", "publisher": "",
+            "size": os.path.getsize(path), "url": "", "desktop": [], "app_id": ""}
+
+
+def appimage_info(path):
+    base = os.path.basename(path)
+    name = re.sub(r"\.(appimage|dmg)$", "", base, flags=re.I)
+    name = re.split(r"[-_ ](v?\d[\w.]*|x86_64|amd64|linux)", name, maxsplit=1)[0] or name
+    return {"name": name.replace("_", " "), "version": "", "summary": "", "publisher": "",
+            "size": os.path.getsize(path), "url": "", "desktop": []}
+
+
+def flathub_match(name, ids=()):
+    """The same program on Flathub, from the catalogue already on this PC (Software keeps it
+    up to date). Read directly: `flatpak search` may ask for an admin password to refresh it."""
+    import xml.etree.ElementTree as ET
+    want = re.sub(r"[^a-z0-9]", "", (name or "").lower())
+    ids = {i.lower() for i in ids}
+    if len(want) < 3 and not ids:
+        return None
+    for base in ("/var/lib/flatpak/appstream/flathub", os.path.join(DATA, "flatpak", "appstream", "flathub")):
+        xml = os.path.join(base, os.uname().machine, "active", "appstream.xml")
+        if not os.path.exists(xml):
+            continue
+        try:
+            for _, el in ET.iterparse(xml, events=("end",)):
+                if el.tag != "component":
+                    continue
+                app_id = el.findtext("id") or ""
+                title = next((n.text for n in el.findall("name") if not n.attrib), "") or ""
+                have = re.sub(r"[^a-z0-9]", "", title.lower())
+                el.clear()
+                if app_id.lower().removesuffix(".desktop") in ids:
+                    return app_id.removesuffix(".desktop"), title
+                if len(want) >= 3 and have and (have == want or (len(have) >= 4 and (want.startswith(have) or have.startswith(want)))):
+                    return app_id.removesuffix(".desktop"), title
+        except (OSError, ET.ParseError):
+            continue
+    return None
+
+
+# ----------------------------------------------------------------------------- installing
+def record_path(app_id):
+    return os.path.join(RECORDS, app_id + ".json")
+
+
+def save_record(rec):
+    os.makedirs(RECORDS, exist_ok=True)
+    with open(record_path(rec["id"]), "w") as f:
+        json.dump(rec, f, indent=1)
+
+
+def find_record(info, kind):
+    for p in glob.glob(os.path.join(RECORDS, "*.json")):
+        try:
+            with open(p) as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if rec.get("kind") == kind and rec.get("package") == info["name"]:
+            return rec
+    return None
+
+
+DESKTOP_ICON = True  # "Put an icon on the desktop" in the window (on by default, as in most setups)
+
+
+def put_on_desktop(menu_files):
+    if not DESKTOP_ICON:
+        return []
+    desk, placed = desktop_dir(), []
+    os.makedirs(desk, exist_ok=True)
+    for m in menu_files:
+        dest = os.path.join(desk, os.path.basename(m))
+        if not os.path.exists(dest):
+            shutil.copy(m, dest)
+            os.chmod(dest, 0o755)  # executable = trusted in KDE (no "untrusted" question)
+        placed.append(dest)
+    return placed
+
+
+def install_appimage(path, info, log):
+    os.makedirs(APPS_DIR, exist_ok=True)
+    app_id = "appimage-" + slug(info["name"])
+    dest = os.path.join(APPS_DIR, os.path.basename(path))
+    if os.path.abspath(path) != os.path.abspath(dest):
+        shutil.copy2(path, dest)
+    os.chmod(dest, 0o755)
+    log(f"Copied to {dest}")
+    name, icon, comment = info["name"], "application-x-executable", ""
+    with tempfile.TemporaryDirectory() as tmp:
+        # The AppImage's own .desktop file and icon (extraction only; the program is not started).
+        subprocess.run([dest, "--appimage-extract", "*.desktop"], cwd=tmp, capture_output=True, timeout=60)
+        # .DirIcon is usually a symlink: extract what it points to (a short chain at most).
+        want = ".DirIcon"
+        for _ in range(4):
+            subprocess.run([dest, "--appimage-extract", want], cwd=tmp, capture_output=True, timeout=60)
+            link = os.path.join(tmp, "squashfs-root", want)
+            if not os.path.islink(link):
+                break
+            want = os.path.normpath(os.path.join(os.path.dirname(want), os.readlink(link)))
+            if want.startswith(("..", "/")):
+                break
+        for d in glob.glob(os.path.join(tmp, "squashfs-root", "*.desktop")):
+            kf = GLib.KeyFile()
+            try:
+                kf.load_from_file(d, GLib.KeyFileFlags.NONE)
+                name = kf.get_locale_string("Desktop Entry", "Name", None) or name
+                comment = kf.get_locale_string("Desktop Entry", "Comment", None)
+            except GLib.Error:
+                pass
+            break
+        diricon = os.path.join(tmp, "squashfs-root", ".DirIcon")
+        if os.path.exists(diricon):
+            real = os.path.realpath(diricon)
+            if real.startswith(os.path.join(tmp, "squashfs-root")) and os.path.isfile(real):
+                os.makedirs(ICON_DIR, exist_ok=True)
+                icon = os.path.join(ICON_DIR, app_id + (".svg" if real.endswith(".svg") else ".png"))
+                shutil.copy(real, icon)
+    os.makedirs(MENU_DIR, exist_ok=True)
+    menu = os.path.join(MENU_DIR, app_id + ".desktop")
+    with open(menu, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\n"
+                f"Name={name}\nComment={comment}\nIcon={icon}\n"
+                f"Exec={shlex.quote(dest)} %U\nTerminal=false\nCategories=Utility;\n"
+                f"X-ROK-Installed-By=rok-install\n")
+    log(f"Added {name} to Start")
+    rec = {"id": app_id, "kind": "appimage", "package": info["name"], "name": name, "file": dest,
+           "menu": [menu], "desktop": put_on_desktop([menu])}
+    save_record(rec)
+    return rec
+
+
+def fedora_version():
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                if line.startswith("VERSION_ID="):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return "latest"
+
+
+LAST_OUTPUT = []
+
+
+def run_logged(cmd, log):
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    LAST_OUTPUT.clear()
+    for line in p.stdout:
+        LAST_OUTPUT.append(line)
+        log(line.rstrip())
+    return p.wait()
+
+
+WRONG_VERSION = ("could not satisfy dependencies", "unable to satisfy", "held broken packages", "unmet dependencies", "nothing provides", "conflicting requests",
+                 "depends on", "requires")
+
+
+def install_in_box(path, info, kind, log):
+    box, image, cmd, friendly, _ = BOXES[kind]
+    image = image.format(fedora=fedora_version())
+    have = subprocess.run(["podman", "container", "exists", box]).returncode == 0
+    if not have:
+        log(f"Preparing the {friendly} (first time only)…")
+        if run_logged(["distrobox", "create", "--yes", "--no-entry", "--name", box, "--image", image], log) != 0:
+            raise RuntimeError(f"The {friendly} could not be prepared. Check the internet connection.")
+    # The file must be visible inside the box: the box sees the home folder.
+    src, tmpcopy = os.path.abspath(path), None
+    if not src.startswith(os.path.expanduser("~") + "/"):
+        tmpcopy = os.path.join(os.path.expanduser("~"), ".cache", "rok-install", os.path.basename(path))
+        os.makedirs(os.path.dirname(tmpcopy), exist_ok=True)
+        shutil.copy(src, tmpcopy)
+        src = tmpcopy
+    log(f"Installing {info['name']} in the {friendly}…")
+    inner = cmd.format(file=shlex.quote(src))
+    rc = run_logged(["distrobox", "enter", box, "--", "bash", "-lc", inner], log)
+    if tmpcopy:
+        os.remove(tmpcopy)
+    if rc != 0:
+        out = "".join(LAST_OUTPUT[-60:]).lower()
+        if any(w in out for w in WRONG_VERSION):
+            raise RuntimeError(
+                "This package was made for a different Linux version and needs parts that are not available "
+                f"here ({ {'rpm': 'Fedora ' + fedora_version(), 'arch': 'Arch Linux'}.get(kind, 'Ubuntu 24.04') } is used). On the "
+                "maker's website, look for the AppImage or Flatpak version, or one for "
+                f"{ {'rpm': 'Fedora', 'arch': 'Arch Linux'}.get(kind, 'Ubuntu 24.04') }.")
+        raise RuntimeError("The package could not be installed. The details are shown below.")
+    before = set(glob.glob(os.path.join(MENU_DIR, f"{box}-*.desktop")))
+    for d in info["desktop"]:
+        log(f"Adding {os.path.basename(d)} to Start…")
+        # The full path: distrobox-export does not find reverse-DNS names like org.gnome.Mines.
+        run_logged(["distrobox", "enter", box, "--", "distrobox-export", "--app", d], log)
+    menus = sorted(set(glob.glob(os.path.join(MENU_DIR, f"{box}-*.desktop"))) - before)
+    if not menus and info["desktop"]:
+        menus = [m for m in glob.glob(os.path.join(MENU_DIR, f"{box}-*.desktop"))
+                 if any(os.path.basename(d)[:-8] in m for d in info["desktop"])]
+    for m in menus:
+        # Distrobox names them "Mines (on rok-fedora)"; users just see "Mines", as on Windows.
+        with open(m) as f:
+            text = f.read()
+        with open(m, "w") as f:
+            f.write(text.replace(f" (on {box})", ""))
+    shown = info["name"]
+    if menus:  # the program's own name ("Mines"), not the package name ("gnome-mines")
+        kf = GLib.KeyFile()
+        try:
+            kf.load_from_file(menus[0], GLib.KeyFileFlags.NONE)
+            shown = kf.get_string("Desktop Entry", "Name")
+        except GLib.Error:
+            pass
+    rec = {"id": f"{kind}-{slug(info['name'])}", "kind": kind, "package": info["name"], "name": shown,
+           "box": box, "menu": menus, "desktop": put_on_desktop(menus)}
+    save_record(rec)
+    if not menus:
+        log("This package has no Start menu entry (a command-line tool). "
+            f"Use it from a terminal with: distrobox enter {box}")
+    return rec
+
+
+def flatpak_scope():
+    """Administrators (wheel) install for the whole PC: no password (flatpak's own polkit rule) and
+    the runtimes are shared with Software's apps. Standard users install just for themselves."""
+    import grp
+    try:
+        return "--system" if grp.getgrnam("wheel").gr_gid in os.getgroups() else "--user"
+    except KeyError:
+        return "--user"
+
+
+def install_flatpak(path, info, kind, log):
+    """No admin password in either scope; updates come with Software."""
+    scope = flatpak_scope()
+    cmd = ["flatpak", "install", scope, "--noninteractive", "-y"]
+    cmd += ["--bundle", path] if kind == "flatpak" else ["--from", path]
+    log(f"Installing {info['name']}…")
+    if run_logged(cmd, log) != 0:
+        raise RuntimeError("The program could not be installed. Check the internet connection; the details are shown below.")
+    app_id = info.get("app_id")
+    if not app_id:  # a bundle names its app only while installing ("Installing app/org.x.Y/x86_64/…")
+        m = re.search(r"app/([A-Za-z0-9_.-]+)/", "".join(LAST_OUTPUT))
+        app_id = m.group(1) if m else slug(info["name"])
+    if kind == "flatpak":
+        hit = flathub_match("", [app_id])
+        info = dict(info, name=hit[1] if hit else info["name"])
+    base = "/var/lib/flatpak" if scope == "--system" else os.path.join(DATA, "flatpak")
+    menus = [m for m in (os.path.join(base, "exports", "share", "applications", app_id + ".desktop"),)
+             if os.path.exists(m)]
+    rec = {"id": "flatpak-" + slug(app_id), "kind": kind, "package": info["name"], "name": info["name"],
+           "app_id": app_id, "scope": scope, "menu": menus, "desktop": put_on_desktop(menus)}
+    save_record(rec)
+    return rec
+
+
+def missing_libs(exe, extra_dirs=()):
+    """Libraries the program needs that this PC does not have (ldd "not found")."""
+    env = dict(os.environ)
+    if extra_dirs:
+        env["LD_LIBRARY_PATH"] = ":".join(extra_dirs)
+    try:
+        out = subprocess.run(["ldd", exe], capture_output=True, text=True, timeout=30, env=env).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted({l.split("=>")[0].strip() for l in out.splitlines() if "not found" in l})
+
+
+def check_libs(exe, folder, extra_dirs=()):
+    miss = missing_libs(exe, extra_dirs)
+    if miss:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise RuntimeError("This program needs parts that ROK OS does not have (" + ", ".join(miss[:3]) +
+                           ("…" if len(miss) > 3 else "") + "). Get it from Software, or download its AppImage "
+                           "or Flatpak version from the maker's website.")
+
+
+def install_snap(path, info, log):
+    """Unpack a .snap into ~/Applications and start its program directly (no snapd). Works for snaps
+    that carry their own libraries (Electron apps, most desktop apps); Software is offered first."""
+    meta = info.get("snap") or {}
+    top = meta.get("name") or slug(info["name"])
+    dest = os.path.join(APPS_DIR, top + ".snap-app")
+    if os.path.exists(dest):
+        shutil.rmtree(dest)
+    os.makedirs(APPS_DIR, exist_ok=True)
+    log(f"Unpacking to {dest}…")
+    if run_logged(["unsquashfs", "-q", "-n", "-d", dest, path], log) != 0:
+        raise RuntimeError("The package could not be unpacked.")
+    # The real program: the last part of the snap command that is a file in the package
+    # ("bin/desktop-launch $SNAP/usr/share/discord/Discord" -> usr/share/discord/Discord).
+    exe = None
+    for tok in reversed(shlex.split(meta.get("app", {}).get("command", ""))):
+        cand = os.path.join(dest, tok.replace("${SNAP}/", "").replace("$SNAP/", "").lstrip("/"))
+        if os.path.isfile(cand):
+            with open(cand, "rb") as f:
+                if f.read(4) == b"\x7fELF":
+                    exe = cand
+                    break
+            exe = exe or cand
+    if not exe:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise RuntimeError("This Snap package needs the Snap system to run. Get the program from Software, "
+                           "or download its AppImage, Flatpak, .rpm or .deb version from the maker's website.")
+    # The snap's own libraries (Ubuntu builds) come first, as snapd would arrange.
+    libdirs = [d for d in (os.path.join(dest, "usr", "lib", "x86_64-linux-gnu"),
+                           os.path.join(dest, "lib", "x86_64-linux-gnu"), os.path.join(dest, "usr", "lib"))
+               if os.path.isdir(d)]
+    check_libs(exe, dest, libdirs)
+    ldpath = f"LD_LIBRARY_PATH={shlex.quote(':'.join(libdirs))} " if libdirs else ""
+    name, comment, icon = info["name"], info.get("summary", ""), "application-x-executable"
+    for d in glob.glob(os.path.join(dest, "meta", "gui", "*.desktop")):
+        kf = GLib.KeyFile()
+        try:
+            kf.load_from_file(d, GLib.KeyFileFlags.NONE)
+            name = kf.get_locale_string("Desktop Entry", "Name", None) or name
+            ic = kf.get_string("Desktop Entry", "Icon").replace("${SNAP}", dest).replace("$SNAP", dest)
+            icon = ic if os.path.exists(ic) else icon
+        except GLib.Error:
+            pass
+        break
+    if icon == "application-x-executable":
+        icon = next(iter(glob.glob(os.path.join(dest, "meta", "gui", "*.png")) +
+                         glob.glob(os.path.join(dest, "meta", "gui", "*.svg"))), icon)
+    app_id = "snap-" + slug(top)
+    menu = os.path.join(MENU_DIR, app_id + ".desktop")
+    os.makedirs(MENU_DIR, exist_ok=True)
+    with open(menu, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\n"
+                f"Name={name}\nComment={comment}\nIcon={icon}\n"
+                f"Exec=env SNAP={shlex.quote(dest)} {ldpath}{shlex.quote(exe)} %U\nPath={os.path.dirname(exe)}\n"
+                "Terminal=false\nCategories=Utility;\nX-ROK-Installed-By=rok-install\n")
+    log(f"Added {name} to Start")
+    rec = {"id": app_id, "kind": "snap", "package": info["name"], "name": name, "folder": dest,
+           "menu": [menu], "desktop": put_on_desktop([menu])}
+    save_record(rec)
+    return rec
+
+
+def install_script(path, info, log):
+    """A maker's own install script (.sh/.run/.bin): run it in a terminal window (it may ask
+    questions), then put what it added to Start on the desktop too."""
+    watch = [MENU_DIR, os.path.join(DATA, "flatpak", "exports", "share", "applications")]
+    before = {f for d in watch for f in glob.glob(os.path.join(d, "*.desktop"))}
+    d = os.path.dirname(os.path.abspath(path))
+    q = shlex.quote(os.path.abspath(path))
+    with open(path, "rb") as f:
+        elf = f.read(4) == b"\x7fELF"
+    runner = f"chmod +x {q} && {q}" if elf else f"bash {q}"
+    script = (f"cd {shlex.quote(d)} && {runner}; rc=$?; echo; "
+              "if [ $rc = 0 ]; then echo 'Finished. Press Enter to close this window.'; "
+              "else echo \"The installer stopped with an error ($rc). Press Enter to close this window.\"; fi; read -r _")
+    log("The installer runs in the terminal window. Answer its questions there.")
+    subprocess.run(["konsole", "--nofork", "--hide-menubar", "-e", "bash", "-c", script])
+    menus = sorted({f for d in watch for f in glob.glob(os.path.join(d, "*.desktop"))} - before)
+    name = info["name"]
+    for m in menus[:1]:
+        kf = GLib.KeyFile()
+        try:
+            kf.load_from_file(m, GLib.KeyFileFlags.NONE)
+            name = kf.get_locale_string("Desktop Entry", "Name", None) or name
+        except GLib.Error:
+            pass
+    rec = {"id": "script-" + slug(info["name"]), "kind": "script", "package": info["name"], "name": name,
+           "menu": menus, "desktop": put_on_desktop(menus)}
+    if menus:
+        save_record(rec)
+    return rec
+
+
+def install_archive(path, info, log):
+    exe, desktop, icon = archive_program(path)
+    flat = "/" not in exe  # no main folder in the archive: unpack it into one named after the program
+    top = info["name"] if flat else exe.split("/")[0]
+    app_id = "archive-" + slug(top)
+    dest_root = os.path.join(APPS_DIR, top)
+    base = dest_root if flat else APPS_DIR
+    if os.path.exists(dest_root):
+        shutil.rmtree(dest_root)
+    os.makedirs(base, exist_ok=True)
+    log(f"Unpacking to {dest_root}…")
+    mode = "r:zst" if path.lower().endswith(".zst") else "r:*"
+    with tarfile.open(path, mode) as t:
+        # "data" filter: no absolute paths, no "..", no device files, no links out of the folder.
+        members = [m for m in t.getmembers() if flat or m.name.lstrip("./").split("/")[0] == top]
+        t.extractall(base, members=members, filter="data")
+    exe_path = os.path.join(base, exe)
+    os.chmod(exe_path, os.stat(exe_path).st_mode | 0o755)
+    check_libs(exe_path, dest_root)
+    name, comment, icon_path = top, "", "application-x-executable"
+    if desktop:
+        kf = GLib.KeyFile()
+        try:
+            kf.load_from_file(os.path.join(base, desktop), GLib.KeyFileFlags.NONE)
+            name = kf.get_locale_string("Desktop Entry", "Name", None) or name
+            comment = kf.get_locale_string("Desktop Entry", "Comment", None)
+        except GLib.Error:
+            pass
+    if icon:
+        icon_path = os.path.join(base, icon)
+    os.makedirs(MENU_DIR, exist_ok=True)
+    menu = os.path.join(MENU_DIR, app_id + ".desktop")
+    with open(menu, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\n"
+                f"Name={name}\nComment={comment}\nIcon={icon_path}\n"
+                f"Exec={shlex.quote(exe_path)} %U\nPath={os.path.dirname(exe_path)}\n"
+                "Terminal=false\nCategories=Utility;\nX-ROK-Installed-By=rok-install\n")
+    log(f"Added {name} to Start")
+    rec = {"id": app_id, "kind": "archive", "package": top, "name": name, "folder": dest_root,
+           "menu": [menu], "desktop": put_on_desktop([menu])}
+    save_record(rec)
+    return rec
+
+
+def remove(rec, log=print):
+    for f in rec.get("desktop", []) + rec.get("menu", []):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    if rec["kind"] == "appimage":
+        try:
+            os.remove(rec["file"])
+        except OSError:
+            pass
+        for ext in (".png", ".svg"):
+            try:
+                os.remove(os.path.join(ICON_DIR, rec["id"] + ext))
+            except OSError:
+                pass
+    elif rec["kind"] in ("archive", "snap"):
+        if rec.get("folder", "").startswith(APPS_DIR + "/"):
+            shutil.rmtree(rec["folder"], ignore_errors=True)
+    elif rec["kind"] in ("flatpakref", "flatpak"):
+        rec = dict(rec, menu=[])  # the menu entry belongs to flatpak and goes with the app
+        run_logged(["flatpak", "uninstall", rec.get("scope", "--user"), "--noninteractive", "-y", rec["app_id"]], log)
+    elif rec.get("box"):
+        cmd = {"rpm": "sudo dnf -y remove ", "arch": "sudo pacman -Rns --noconfirm "}.get(
+            rec["kind"], "sudo apt-get -y purge --autoremove ")
+        run_logged(["distrobox", "enter", rec["box"], "--", "bash", "-lc", cmd + shlex.quote(rec["package"])], log)
+    try:
+        os.remove(record_path(rec["id"]))
+    except OSError:
+        pass
+    subprocess.run(["update-desktop-database", MENU_DIR], capture_output=True)
+
+
+# ----------------------------------------------------------------------------- window
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app, path):
+        super().__init__(application=app, title="Install", default_width=520)
+        self.path = path
+        self.kind = kind_of(path)
+        if self.kind == "plain-archive":  # only reached from the file picker
+            self.kind = None
+        try:
+            self.info = {"rpm": rpm_info, "deb": deb_info, "appimage": appimage_info,
+                          "flatpakref": flatpakref_info, "archive": archive_info,
+                          "mac": other_info, "snap": snap_info, "arch": arch_info, "flatpak": other_info,
+                          "script": other_info}.get(
+                self.kind, lambda p: {"name": os.path.basename(p), "version": "", "summary": "", "publisher": "",
+                                      "size": os.path.getsize(p), "url": "", "desktop": []})(path)
+        except Exception:  # damaged or unsupported package
+            self.kind, self.info = None, {"name": os.path.basename(path)}
+        self.info["name"] = self.info.get("name") or os.path.basename(path)
+
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        self.set_content(tv)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
+                       margin_top=18, margin_bottom=18, margin_start=24, margin_end=24)
+        tv.set_content(page)
+
+        title = Gtk.Label(label=self.info["name"], xalign=0, wrap=True)
+        title.add_css_class("title-1")
+        page.append(title)
+        sub = " ".join(x for x in (self.info.get("version") and "Version " + self.info["version"],
+                                   self.info.get("publisher") and "· " + self.info["publisher"]) if x)
+        if sub:
+            l = Gtk.Label(label=sub, xalign=0, wrap=True); l.add_css_class("dim-label"); page.append(l)
+        if self.info.get("summary"):
+            page.append(Gtk.Label(label=self.info["summary"], xalign=0, wrap=True))
+
+        self.facts = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.facts.add_css_class("boxed-list")
+        page.append(self.facts)
+        self.add_facts()
+
+        # Options, as in a Windows setup.
+        self.options = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, visible=False)
+        self.options.add_css_class("boxed-list")
+        self.icon_switch = Adw.SwitchRow(title="Put an icon on the desktop", active=True)
+        self.options.append(self.icon_switch)
+        page.append(self.options)
+
+        self.status = Gtk.Label(xalign=0, wrap=True)
+        page.append(self.status)
+        self.open_now = Gtk.CheckButton(visible=False, active=True)
+        page.append(self.open_now)
+        self.spinner = Adw.Spinner(visible=False)
+        page.append(self.spinner)
+
+        self.logbuf = Gtk.TextBuffer()
+        lv = Gtk.TextView(buffer=self.logbuf, editable=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        sc = Gtk.ScrolledWindow(child=lv, min_content_height=160)
+        self.details = Gtk.Expander(label="Details", child=sc)
+        page.append(self.details)
+
+        self.buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        page.append(self.buttons)
+        self.show_start()
+
+    # -- content
+    def fact(self, title, text):
+        row = Adw.ActionRow(title=title, subtitle=text)
+        row.set_subtitle_selectable(True)
+        self.facts.append(row)
+
+    def add_facts(self):
+        k = self.kind
+        if self.info.get("size"):
+            self.fact("Size", human(self.info["size"]))
+        if k == "appimage":
+            self.fact("Where it goes", "Your Applications folder. Nothing in the system is changed.")
+            self.fact("What it can access", "Like any program you start: your files and the internet.")
+        elif k in BOXES:
+            box, _, _, friendly, dl = BOXES[k]
+            self.fact("Where it goes", f"The {friendly}, a separate space for {k.upper()} programs. "
+                      "The system itself is not changed, so updates never break it.")
+            self.fact("What it can access", "Your home folder and the internet, not the system files.")
+            if subprocess.run(["podman", "container", "exists", box]).returncode != 0:
+                self.fact("First time", f"The {friendly} is downloaded once ({dl}).")
+        elif k in ("flatpakref", "flatpak"):
+            src = self.info.get("source", "")
+            trusted = src.endswith("flathub.org")
+            self.fact("From", "Flathub, the main Linux app store" if trusted else (src or "unknown"))
+            who = "all users of this PC" if flatpak_scope() == "--system" else "only for you"
+            self.fact("Where it goes", f"Your apps ({who}). It runs in a safe space and updates "
+                      "with Software. The system itself is not changed.")
+            self.fact("What it can access", "Only what the program asks for (shown in Software after install).")
+            if not trusted and kind_of(self.path) == "flatpakref":
+                self.fact("Warning", "This program does not come from Flathub. Only install it if you trust "
+                          "the website you downloaded it from.")
+        elif k == "archive":
+            self.fact("Where it goes", "Your Applications folder. Nothing in the system is changed.")
+            self.fact("What it can access", "Like any program you start: your files and the internet.")
+        elif k == "snap":
+            self.fact("Where it goes", "Your Applications folder. Nothing in the system is changed.")
+            self.fact("Good to know", "This is a Snap package (made for Ubuntu). ROK OS unpacks it and starts "
+                      "the program directly; most desktop programs work. If it is in Software, that version "
+                      "is better: it updates by itself.")
+        elif k == "mac":
+            self.fact("This is a Mac program", "Programs made for Apple Mac computers (.dmg) do not run on "
+                      "ROK OS, just as they do not run on Windows. Download the Windows or Linux version "
+                      "from the maker's website instead, or get it from Software if it is listed there.")
+        elif k == "script":
+            self.fact("Warning", "This is an install script. It runs with your rights and can change "
+                      "anything in your home folder. Only run it if you trust where it came from.")
+        else:
+            self.fact("Not supported", "This file is not a program package ROK OS can install.")
+
+    def clear_buttons(self):
+        while (c := self.buttons.get_first_child()):
+            self.buttons.remove(c)
+
+    def button(self, label, cb, style=None):
+        b = Gtk.Button(label=label)
+        if style:
+            b.add_css_class(style)
+        b.connect("clicked", lambda *_: cb())
+        self.buttons.append(b)
+        return b
+
+    def show_start(self):
+        self.clear_buttons()
+        self.button("Cancel", self.close)
+        if not self.kind:
+            return
+        rec = find_record(self.info, self.kind)
+        if rec:
+            self.status.set_text(f"{rec['name']} is already installed.")
+            self.button("Remove", lambda: self.do_remove(rec), "destructive-action")
+            if rec.get("menu"):
+                self.button("Open", lambda: self.open_app(rec), "suggested-action")
+            return
+        if self.kind == "mac":
+            self.install_btn = Gtk.Button()  # not shown; the Software offer replaces it
+            threading.Thread(target=self.check_flathub, daemon=True).start()
+            return
+        if self.kind == "flatpakref" and self.info.get("app_id") and subprocess.run(
+                ["flatpak", "info", self.info["app_id"]], capture_output=True).returncode == 0:
+            self.status.set_text(f"{self.info['name']} is already installed.")
+            b = self.button("Open", lambda: (subprocess.Popen(["flatpak", "run", self.info["app_id"]],
+                                                              start_new_session=True), self.close()),
+                            "suggested-action")
+            return
+        self.install_btn = self.button("Install", self.do_install, "suggested-action")
+        self.options.set_visible(True)
+        if self.kind != "flatpakref":
+            # Same app on Flathub? Offer it first: it updates by itself.
+            threading.Thread(target=self.check_flathub, daemon=True).start()
+
+    def check_flathub(self):
+        ids = [os.path.basename(d)[:-len(".desktop")] for d in self.info.get("desktop", [])]
+        m = flathub_match(self.info["name"], ids)
+        if m:
+            GLib.idle_add(self.offer_flathub, *m)
+
+    def offer_flathub(self, app_id, name):
+        self.fact("Recommended", f"{name} is also in Software. That version updates by itself "
+                  "and runs in a safe space.")
+        b = Gtk.Button(label="Get it from Software")
+        b.add_css_class("suggested-action")
+        b.connect("clicked", lambda *_: (Gio.AppInfo.launch_default_for_uri(f"appstream://{app_id}", None),
+                                         self.close()))
+        self.install_btn.remove_css_class("suggested-action")
+        self.buttons.append(b)
+        return False
+
+    # -- actions
+    def log(self, line):
+        GLib.idle_add(lambda: (self.logbuf.insert(self.logbuf.get_end_iter(), line + "\n"), False)[1])
+
+    def busy(self, text):
+        self.status.set_text(text)
+        self.spinner.set_visible(True)
+        self.clear_buttons()
+
+    def do_install(self):
+        global DESKTOP_ICON
+        DESKTOP_ICON = self.icon_switch.get_active()
+        self.options.set_sensitive(False)
+        self.busy(f"Installing {self.info['name']}…")
+
+        def work():
+            try:
+                if self.kind in ("flatpakref", "flatpak"):
+                    rec = install_flatpak(self.path, self.info, self.kind, self.log)
+                elif self.kind == "archive":
+                    rec = install_archive(self.path, self.info, self.log)
+                elif self.kind == "snap":
+                    rec = install_snap(self.path, self.info, self.log)
+                elif self.kind == "script":
+                    rec = install_script(self.path, self.info, self.log)
+                elif self.kind == "appimage":
+                    rec = install_appimage(self.path, self.info, self.log)
+                else:
+                    rec = install_in_box(self.path, self.info, self.kind, self.log)
+                subprocess.run(["update-desktop-database", MENU_DIR], capture_output=True)
+                GLib.idle_add(self.done, rec, None)
+            except Exception as e:  # shown to the user, details in the log
+                GLib.idle_add(self.done, None, str(e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def done(self, rec, err):
+        self.spinner.set_visible(False)
+        self.clear_buttons()
+        if err:
+            self.status.set_text(err)
+            self.status.add_css_class("error")
+            self.details.set_expanded(True)
+            self.button("Close", self.close)
+            return False
+        where = ("in Start and on the desktop" if rec.get("desktop") else "in Start") if rec.get("menu") else "on this PC"
+        self.status.set_text(f"{rec['name']} is installed. You can find it {where}.")
+        self.status.add_css_class("success")
+        if rec.get("menu"):
+            self.open_now.set_label(f"Open {rec['name']} now")
+            self.open_now.set_visible(True)
+        self.button("Finish", lambda: self.finish(rec), "suggested-action")
+        return False
+
+    def finish(self, rec):
+        if rec.get("menu") and self.open_now.get_active():
+            self.open_app(rec)
+        self.close()
+
+    def do_remove(self, rec):
+        self.busy(f"Removing {rec['name']}…")
+
+        def work():
+            remove(rec, self.log)
+            GLib.idle_add(self.removed, rec)
+        threading.Thread(target=work, daemon=True).start()
+
+    def removed(self, rec):
+        self.spinner.set_visible(False)
+        self.clear_buttons()
+        self.status.set_text(f"{rec['name']} was removed.")
+        self.button("Close", self.close, "suggested-action")
+        return False
+
+    def open_app(self, rec):
+        entry = Gio.DesktopAppInfo.new_from_filename(rec["menu"][0])
+        if entry:
+            entry.launch([], None)
+        self.close()
+
+    def run_script(self):
+        d = os.path.dirname(os.path.abspath(self.path))
+        q = shlex.quote(os.path.abspath(self.path))
+        script = f"cd {shlex.quote(d)} && bash {q}; echo; read -rp 'Finished. Press Enter to close.'"
+        subprocess.Popen(["konsole", "-e", "bash", "-c", script], start_new_session=True)
+        self.close()
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_OPEN | Gio.ApplicationFlags.NON_UNIQUE)
+
+    def do_open(self, files, n, hint):
+        for f in files:
+            p = f.get_path()
+            if not p:
+                continue
+            if kind_of(p) == "plain-archive":
+                # Just an archive of files, not a program: open it as before (Ark).
+                subprocess.Popen(["ark", p], start_new_session=True)
+                continue
+            Window(self, p).present()
+
+    def do_activate(self):
+        dlg = Gtk.FileDialog(title="Choose a program to install")
+        dlg.open(None, None, lambda d, r: self.picked(d, r))
+        self.hold()
+
+    def picked(self, dlg, res):
+        self.release()
+        try:
+            f = dlg.open_finish(res)
+        except GLib.Error:
+            return
+        Window(self, f.get_path()).present()
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--remove":
+        try:
+            with open(record_path(sys.argv[2])) as f:
+                remove(json.load(f))
+        except OSError:
+            print(f"rok-install: {sys.argv[2]} is not installed", file=sys.stderr)
+            return 1
+        return 0
+    return App().run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

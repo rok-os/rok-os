@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Windows Environment
+GenericName=Run Windows programs
+Comment=A real Windows in the background for programs that do not run on ROK OS directly
+Exec=rok-windows-env
+Icon=computer
+Terminal=false
+Categories=System;Emulator;
+Keywords=windows;vm;virtual;accounting;token;signature;anaf;remoteapp;
+StartupNotify=true

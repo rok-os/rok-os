@@ -1,0 +1,42 @@
+Windows Registry Editor Version 5.00
+
+; ROK Dark colours for Windows programs (docs/DESIGN.md). Applied once by rok-run when it creates
+; the Windows folder. Programs that draw their own UI (most games, Chromium/Electron apps) ignore it.
+
+[HKEY_CURRENT_USER\Control Panel\Colors]
+"ActiveBorder"="34 33 43"
+"ActiveTitle"="34 33 43"
+"AppWorkSpace"="22 21 29"
+"Background"="18 17 24"
+"ButtonAlternateFace"="42 41 53"
+"ButtonDkShadow"="12 11 16"
+"ButtonFace"="42 41 53"
+"ButtonHilight"="62 60 76"
+"ButtonLight"="52 50 64"
+"ButtonShadow"="22 21 29"
+"ButtonText"="236 235 245"
+"GradientActiveTitle"="34 33 43"
+"GradientInactiveTitle"="28 27 36"
+"GrayText"="161 158 181"
+"Hilight"="115 105 191"
+"HilightText"="255 255 255"
+"HotTrackingColor"="150 138 224"
+"InactiveBorder"="28 27 36"
+"InactiveTitle"="28 27 36"
+"InactiveTitleText"="161 158 181"
+"InfoText"="236 235 245"
+"InfoWindow"="34 33 43"
+"Menu"="28 27 36"
+"MenuBar"="28 27 36"
+"MenuHilight"="115 105 191"
+"MenuText"="236 235 245"
+"Scrollbar"="28 27 36"
+"TitleText"="236 235 245"
+"Window"="22 21 29"
+"WindowFrame"="12 11 16"
+"WindowText"="236 235 245"
+
+; Wine's "Light" visual theme overrides the colours above on headers, status bars and tabs: off.
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\ThemeManager]
+"ThemeActive"="0"
+"DllName"=""

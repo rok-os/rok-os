@@ -1,0 +1,22 @@
+# TEST ONLY: encrypted disk like an install with "Encrypt my data": LUKS2 around btrfs with the
+# installer subvolumes (root → /, var → /var, home → /var/home). Passphrase is test-only.
+[[customizations.disk.partitions]]
+type = "luks"
+minsize = "60 GiB"
+passphrase = "rok-test-disk"
+label = "rokcrypt"
+
+[customizations.disk.partitions.luks]
+type = "btrfs"
+
+[[customizations.disk.partitions.luks.subvolumes]]
+name = "root"
+mountpoint = "/"
+
+[[customizations.disk.partitions.luks.subvolumes]]
+name = "var"
+mountpoint = "/var"
+
+[[customizations.disk.partitions.luks.subvolumes]]
+name = "home"
+mountpoint = "/var/home"

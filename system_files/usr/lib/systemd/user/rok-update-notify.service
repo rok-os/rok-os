@@ -1,0 +1,12 @@
+[Unit]
+Description=Restart to finish updating (ROK OS)
+# Also at login, for an update staged while nobody was logged in.
+After=plasma-workspace.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/sleep 20
+ExecStart=/usr/libexec/rok/rok-update-notify
+
+[Install]
+WantedBy=plasma-workspace.target

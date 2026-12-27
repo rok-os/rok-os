@@ -1,0 +1,125 @@
+#!/usr/bin/python3 -I
+# rok-appearance — "Appearance": choose Dark or Light mode at any time (owner 2026-12-15: "it would be
+# nice to choose dark mode or light mode in the OS"). One click switches colours, icons, window borders,
+# the application style and GTK apps through /usr/libexec/rok/rok-look-apply. GTK 4 + libadwaita.
+import os
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, Gtk  # noqa: E402
+
+APP_ID = "org.rokos.Appearance"
+APPLY = "/usr/libexec/rok/rok-look-apply"
+WALL = "/usr/share/wallpapers/ROK/contents/{}/2560x1600.jpg"
+
+CSS = """
+.rok-card { border-radius: 16px; padding: 6px; }
+.rok-card:checked { box-shadow: 0 0 0 3px var(--accent-bg-color); }
+.rok-card picture { border-radius: 12px; }
+.rok-lead { opacity: 0.75; }
+"""
+CSS_DARK = """
+:root { --accent-bg-color: #7369bf; --accent-color: #968ae0; --window-bg-color: #1c1b24;
+        --view-bg-color: #16151d; --headerbar-bg-color: #22212b; --card-bg-color: #22212b;
+        --window-fg-color: #ecebf5; --view-fg-color: #ecebf5; }
+"""
+CSS_LIGHT = """
+:root { --accent-bg-color: #776abb; --accent-color: #776abb; --window-bg-color: #e6e4ef;
+        --view-bg-color: #ffffff; --headerbar-bg-color: #d9d6e7; --card-bg-color: #ffffff;
+        --window-fg-color: #1d1b29; --view-fg-color: #1d1b29; }
+"""
+
+TITLEBAR_CSS = "/usr/share/rok/gtk/titlebar.css"
+
+
+def rok_titlebar(*_):
+    """Square ROK caption buttons, shared by all ROK apps (/usr/share/rok/gtk/titlebar.css)."""
+    display = Gdk.Display.get_default()
+    if display is None or not os.path.exists(TITLEBAR_CSS):
+        return
+    css = Gtk.CssProvider()
+    css.load_from_path(TITLEBAR_CSS)
+    Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
+
+
+def current_mode():
+    try:
+        out = subprocess.run(["kreadconfig6", "--file", "kdeglobals", "--group", "General", "--key", "ColorScheme"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    return "light" if "Light" in out else "dark"
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Appearance", default_width=640, default_height=420)
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(self.get_display(), self.css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        mode = current_mode()
+        self.palette(mode)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin_top=24, margin_bottom=24,
+                      margin_start=32, margin_end=32)
+        title = Gtk.Label(label="Dark or light mode", xalign=0, css_classes=["title-1"])
+        lead = Gtk.Label(label="Changes the colours of the taskbar, the windows and your apps. "
+                         "Dark is easier on the eyes at night and in games; light is clearer in a bright room.",
+                         xalign=0, wrap=True, css_classes=["rok-lead"])
+        box.append(title)
+        box.append(lead)
+
+        row = Gtk.Box(spacing=24, halign=Gtk.Align.CENTER)
+        group = None
+        for key, label in (("dark", "Dark"), ("light", "Light")):
+            pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, width_request=240, height_request=150,
+                              file=Gio.File.new_for_path(WALL.format("images_dark" if key == "dark" else "images")))
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            inner.append(pic)
+            inner.append(Gtk.Label(label=label))
+            btn = Gtk.ToggleButton(child=inner, css_classes=["rok-card", "flat"], active=(key == mode))
+            btn.update_property([Gtk.AccessibleProperty.LABEL], [f"{label} mode"])
+            if group:
+                btn.set_group(group)
+            group = group or btn
+            btn.connect("toggled", self.on_mode, key)
+            row.append(btn)
+        box.append(row)
+        self.note = Gtk.Label(label="Apps that are open now get their new buttons the next time you open them.",
+                              xalign=0, wrap=True, css_classes=["dim-label", "caption"])
+        box.append(self.note)
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        view.set_content(box)
+        self.set_content(view)
+
+    def palette(self, mode):
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.FORCE_LIGHT if mode == "light" else Adw.ColorScheme.FORCE_DARK)
+        self.css.load_from_string(CSS + (CSS_LIGHT if mode == "light" else CSS_DARK))
+
+    def on_mode(self, btn, key):
+        if not btn.get_active():
+            return
+        self.palette(key)
+        if os.access(APPLY, os.X_OK):
+            subprocess.Popen([APPLY, key], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.connect("startup", rok_titlebar)
+
+    def do_activate(self):
+        win = self.props.active_window or Window(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

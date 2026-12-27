@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# One-time update of a user's desktop to the current ROK look (runs from autostart at login).
+#
+# Why: at first login Plasma copies the Global Theme defaults into ~/.config/kdedefaults/ and keeps
+# them. Users created before ROK Glass (2026-12-15) therefore keep Breeze window borders and the old
+# Plasma style after an update, and keep their old taskbar (panel templates only run for new users).
+#
+# What it changes, once per LOOK_VERSION:
+#   1. ~/.config/kdedefaults (the copied defaults only): Plasma style "rok", ROK-Dark/ROK-Light borders,
+#      application style Kvantum (ROK Glass, version 3). Kvantum's theme file is created only if missing.
+#      The user's own choices in ~/.config/{plasmarc,kwinrc} are never touched.
+#   2. The taskbar, only if it is still exactly an old ROK default (same widgets, nothing added or
+#      removed; version 3 also moves ROK Glass 1 from Kickoff to ROK Start, version 4 moves the centred
+#      taskbar to the left, version 5 puts the bar on the screen edge instead of floating). It is
+#      replaced by the current template; pinned apps are kept.
+# Log: ~/.local/state/rok/look-update.log
+set -uo pipefail
+
+LOOK_VERSION=5
+CONF=${XDG_CONFIG_HOME:-${HOME}/.config}
+STATE=${XDG_STATE_HOME:-${HOME}/.local/state}/rok
+MARK=${STATE}/look-version
+LAYOUT=/usr/share/plasma/layout-templates/org.kde.plasma.desktop.defaultPanel/contents/layout.js
+mkdir -p "${STATE}"
+exec >>"${STATE}/look-update.log" 2>&1
+
+[[ "$(cat "${MARK}" 2>/dev/null)" == "${LOOK_VERSION}" ]] && exit 0
+echo "$(date -Is) rok-look-update to version ${LOOK_VERSION}"
+
+# Only for users on the ROK Global Theme (someone who picked another one keeps it).
+pkg=$(cat "${CONF}/kdedefaults/package" 2>/dev/null || true)
+if [[ -n "${pkg}" && "${pkg}" != org.rokos.desktop ]]; then
+    echo "Global Theme is ${pkg}, nothing to do"
+    echo "${LOOK_VERSION}" >"${MARK}"
+    exit 0
+fi
+
+# 1. Copied defaults.
+scheme=$(kreadconfig6 --file kdeglobals --group General --key ColorScheme 2>/dev/null)
+deco=ROK-Dark
+[[ "${scheme}" == ROKLight ]] && deco=ROK-Light
+if [[ -d "${CONF}/kdedefaults" ]]; then
+    kwriteconfig6 --file "${CONF}/kdedefaults/plasmarc" --group Theme --key name rok
+    kwriteconfig6 --file "${CONF}/kdedefaults/kwinrc" --group org.kde.kdecoration2 --key library org.kde.kwin.aurorae
+    kwriteconfig6 --file "${CONF}/kdedefaults/kwinrc" --group org.kde.kdecoration2 --key theme "__aurorae__svg__${deco}"
+    kwriteconfig6 --file "${CONF}/kdedefaults/kwinrc" --group org.kde.kdecoration2 --key ButtonsOnLeft M
+    kwriteconfig6 --file "${CONF}/kdedefaults/kwinrc" --group org.kde.kdecoration2 --key ButtonsOnRight IAX
+    kwriteconfig6 --file "${CONF}/kdedefaults/kdeglobals" --group KDE --key widgetStyle kvantum
+    echo "kdedefaults: Plasma style rok, borders ${deco}, application style kvantum"
+fi
+kv=ROKGlassDark
+[[ "${scheme}" == ROKLight ]] && kv=ROKGlass
+if [[ ! -f "${CONF}/Kvantum/kvantum.kvconfig" && -d "/usr/share/Kvantum/${kv}" ]]; then
+    mkdir -p "${CONF}/Kvantum"
+    kwriteconfig6 --file "${CONF}/Kvantum/kvantum.kvconfig" --group General --key theme "${kv}"
+    echo "Kvantum theme ${kv}"
+fi
+dbus-send --session --type=method_call --dest=org.kde.KWin /KWin org.kde.KWin.reconfigure || true
+own_style=$(kreadconfig6 --file "${CONF}/plasmarc" --group Theme --key name 2>/dev/null)
+if [[ -z "${own_style}" || "${own_style}" == default ]]; then
+    plasma-apply-desktoptheme rok || true
+fi
+
+# 2. Taskbar. Wait for Plasma to be on the session bus (autostart can run before it).
+for _ in $(seq 1 30); do
+    dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.NameHasOwner \
+        string:org.kde.plasmashell 2>/dev/null | grep -q 'boolean true' && break
+    sleep 2
+done
+if [[ -r "${LAYOUT}" ]] && grep -q "ROK OS taskbar" "${LAYOUT}"; then
+    # Known ROK default taskbars: before ROK Glass, ROK Glass 1 (Kickoff), ROK Glass 2 (centred ROK Start)
+    # and ROK Glass 3 (Start on the left, floating). A bar the user changed is never touched.
+    script="var rokKnown = [
+  ['org.kde.plasma.digitalclock','org.kde.plasma.icontasks','org.kde.plasma.kickoff',
+   'org.kde.plasma.marginsseparator','org.kde.plasma.pager','org.kde.plasma.showdesktop',
+   'org.kde.plasma.systemtray','org.rokos.weather'].join(','),
+  ['org.kde.plasma.digitalclock','org.kde.plasma.icontasks','org.kde.plasma.kickoff',
+   'org.kde.plasma.panelspacer','org.kde.plasma.panelspacer','org.kde.plasma.showdesktop',
+   'org.kde.plasma.systemtray','org.rokos.weather'].join(','),
+  ['org.kde.plasma.digitalclock','org.kde.plasma.icontasks',
+   'org.kde.plasma.panelspacer','org.kde.plasma.panelspacer','org.kde.plasma.showdesktop',
+   'org.kde.plasma.systemtray','org.rokos.start','org.rokos.weather'].join(','),
+  ['org.kde.plasma.digitalclock','org.kde.plasma.icontasks','org.kde.plasma.showdesktop',
+   'org.kde.plasma.systemtray','org.rokos.start','org.rokos.weather'].join(',')];
+var rokPanels = panels();
+var rokKeep = null;
+var rokWeather = null;
+var rokDo = false;
+if (rokPanels.length == 1) {
+  var rokW = rokPanels[0].widgets();
+  var rokTypes = rokW.map(function (w) { return w.type; }).filter(function (t) { return t != 'org.kde.plasma.kimpanel'; }).sort().join(',');
+  if (rokKnown.indexOf(rokTypes) >= 0) {
+    rokDo = true;
+    rokW.forEach(function (w) {
+      if (w.type == 'org.kde.plasma.icontasks') { w.currentConfigGroup = ['General']; rokKeep = w.readConfig('launchers', ''); }
+      if (w.type == 'org.rokos.weather') {
+        // The weather city goes with the new bar too (lost in version 5 before 2026-12-16).
+        w.currentConfigGroup = ['General'];
+        rokWeather = { id: w.readConfig('placeId', ''), name: w.readConfig('placeName', ''),
+                       f: w.readConfig('fahrenheit', false) };
+      }
+    });
+  }
+}
+if (rokDo) {
+  rokPanels[0].remove();
+$(cat "${LAYOUT}")
+  if (rokKeep && String(rokKeep).trim() != '') {
+    // readConfig can return the list as one comma-separated string; the task manager only shows
+    // the pins immediately when it gets a real list.
+    if (typeof rokKeep == 'string') { rokKeep = rokKeep.split(','); }
+    panels()[0].widgets().forEach(function (w) {
+      if (w.type == 'org.kde.plasma.icontasks') { w.currentConfigGroup = ['General']; w.writeConfig('launchers', rokKeep); w.reloadConfig(); }
+    });
+  }
+  if (rokWeather && String(rokWeather.id) != '') {
+    panels()[0].widgets().forEach(function (w) {
+      if (w.type == 'org.rokos.weather') {
+        w.currentConfigGroup = ['General'];
+        w.writeConfig('placeId', String(rokWeather.id));
+        w.writeConfig('placeName', String(rokWeather.name));
+        w.writeConfig('fahrenheit', rokWeather.f === true || String(rokWeather.f) == 'true');
+        w.reloadConfig();
+      }
+    });
+  }
+  print('taskbar replaced');
+} else {
+  print('taskbar customised, kept');
+}"
+    dbus-send --session --print-reply --dest=org.kde.plasmashell /PlasmaShell \
+        org.kde.PlasmaShell.evaluateScript string:"${script}" | sed -n 's/^ *string "\(.*\)"$/\1/p'
+fi
+
+echo "${LOOK_VERSION}" >"${MARK}"
+echo "done"

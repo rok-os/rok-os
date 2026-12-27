@@ -1,0 +1,12 @@
+{
+  "KPlugin": {
+    "Id": "ROK",
+    "Name": "ROK",
+    "Authors": [
+      {
+        "Name": "ROK IT Enterprise SRL"
+      }
+    ],
+    "License": "GPL-3.0-or-later"
+  }
+}

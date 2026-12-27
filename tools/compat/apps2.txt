@@ -1,0 +1,39 @@
+# Round 2 (2026-12-16): programs on the owner's PC + other widely used Windows programs. winget IDs.
+# From the owner's PC
+TimKosse.FileZilla.Client
+HeidiSQL.HeidiSQL
+OBSProject.OBSStudio
+qBittorrent.qBittorrent
+RustDesk.RustDesk
+Balena.Etcher
+Valve.Steam
+EpicGames.EpicGamesLauncher
+GOG.Galaxy
+Ubisoft.Connect
+Microsoft.VisualStudioCode
+OpenJS.NodeJS.LTS
+ApacheFriends.Xampp.8.2
+WireGuard.WireGuard
+# Widely used
+Spotify.Spotify
+Mozilla.Thunderbird
+Brave.Brave
+Opera.Opera
+OpenWhisperSystems.Signal
+Rakuten.Viber
+SlackTechnologies.Slack
+GIMP.GIMP.3
+KDE.Krita
+HandBrake.HandBrake
+clsid2.mpc-hc
+Daum.PotPlayer
+PeterPawlowski.foobar2000
+TrackerSoftware.PDF-XChangeEditor
+WinMerge.WinMerge
+CrystalDewWorld.CrystalDiskInfo
+REALiX.HWiNFO
+TechPowerUp.GPU-Z
+Rufus.Rufus
+DBeaver.DBeaver.Community
+ElectronicArts.EADesktop
+Blizzard.BattleNet

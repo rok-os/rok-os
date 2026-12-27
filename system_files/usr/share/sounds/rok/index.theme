@@ -1,0 +1,9 @@
+[Sound Theme]
+Name=ROK
+Comment=ROK OS sounds: soft glass tones (original, made by artwork/sounds.py)
+Inherits=ocean,freedesktop
+Directories=stereo
+Example=desktop-login
+
+[stereo]
+OutputProfile=stereo

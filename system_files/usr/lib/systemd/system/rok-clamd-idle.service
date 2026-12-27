@@ -1,0 +1,6 @@
+[Unit]
+Description=Stop the virus scanner after 15 minutes without scans (frees ~1 GB RAM)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-clamd-idle

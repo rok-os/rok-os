@@ -1,0 +1,4 @@
+# ROK OS Start menu "Pinned" (ROK Start and Kickoff; overrides Bazzite: no Steam/Lutris/portal - those come with the Games pack).
+[General]
+Prepend=preferred://browser;org.kde.dolphin.desktop;io.github.kolunmi.Bazaar.desktop;systemsettings.desktop;org.kde.konsole.desktop;org.kde.kwrite.desktop;org.kde.spectacle.desktop;org.kde.plasma-systemmonitor.desktop;org.rokos.Appearance.desktop;org.rokos.Security.desktop;org.rokos.Welcome.desktop;
+IgnoreDefaults=true

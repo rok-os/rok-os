@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart at night to finish an installed update (ROK OS)
+ConditionPathExists=/run/ostree/staged-deployment
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-update-restart

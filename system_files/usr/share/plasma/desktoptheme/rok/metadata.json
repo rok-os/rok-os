@@ -1,0 +1,19 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "ROK IT",
+                "Email": ""
+            }
+        ],
+        "Category": "",
+        "Description": "ROK OS glass theme: rounded, blurred taskbar and menus that follow the colour scheme",
+        "EnabledByDefault": true,
+        "Id": "rok",
+        "License": "GPL-3.0-or-later",
+        "Name": "ROK Glass",
+        "Version": "1.0",
+        "Website": "https://rokit.ro"
+    },
+    "X-Plasma-API": "5.0"
+}

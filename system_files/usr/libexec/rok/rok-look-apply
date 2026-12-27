@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# rok-look-apply dark|light — switch the whole ROK look for the current user in one go:
+#   colour scheme (ROKDark/ROKLight), icons (Papirus-Dark/-Light), window borders (Aurorae ROK-Dark/
+#   ROK-Light), application style (Kvantum ROKGlassDark/ROKGlass), GTK/libadwaita apps (prefer dark or
+#   default). Used by "Appearance" (rok-appearance), "Welcome" (rok-welcome) and rok-look-update.
+# Apps that are already open pick up the new application style when they are opened again.
+set -uo pipefail
+
+mode=${1:-}
+case "${mode}" in
+    dark)  scheme=ROKDark;  icons=Papirus-Dark;  deco=ROK-Dark;  kv=ROKGlassDark; gtk=prefer-dark ;;
+    light) scheme=ROKLight; icons=Papirus-Light; deco=ROK-Light; kv=ROKGlass;     gtk=default ;;
+    *) echo "usage: rok-look-apply dark|light" >&2; exit 2 ;;
+esac
+CONF=${XDG_CONFIG_HOME:-${HOME}/.config}
+
+plasma-apply-colorscheme "${scheme}" >/dev/null 2>&1 || true
+if [[ -f "/usr/share/icons/${icons}/index.theme" && -x /usr/libexec/plasma-changeicons ]]; then
+    /usr/libexec/plasma-changeicons "${icons}" >/dev/null 2>&1 || true
+fi
+if [[ -d "/usr/share/aurorae/themes/${deco}" ]]; then
+    kwriteconfig6 --file kwinrc --group org.kde.kdecoration2 --key library org.kde.kwin.aurorae
+    kwriteconfig6 --file kwinrc --group org.kde.kdecoration2 --key theme "__aurorae__svg__${deco}"
+    dbus-send --session --type=method_call --dest=org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true
+fi
+if [[ -d "/usr/share/Kvantum/${kv}" ]]; then
+    mkdir -p "${CONF}/Kvantum"
+    kwriteconfig6 --file "${CONF}/Kvantum/kvantum.kvconfig" --group General --key theme "${kv}"
+    # Only switch the widget style if the user has not picked another one (Breeze counts as our old default).
+    style=$(kreadconfig6 --file kdeglobals --group KDE --key widgetStyle 2>/dev/null)
+    if [[ -z "${style}" || "${style}" == Breeze || "${style,,}" == kvantum* ]]; then
+        kwriteconfig6 --file kdeglobals --group KDE --key widgetStyle kvantum
+    fi
+fi
+gsettings set org.gnome.desktop.interface color-scheme "${gtk}" 2>/dev/null || true
+mkdir -p "${XDG_STATE_HOME:-${HOME}/.local/state}/rok"
+echo "${mode}" > "${XDG_STATE_HOME:-${HOME}/.local/state}/rok/look-mode"
+echo "ROK look: ${mode}"

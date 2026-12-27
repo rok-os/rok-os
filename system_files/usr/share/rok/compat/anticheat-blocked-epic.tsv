@@ -1,0 +1,8 @@
+# Epic Games Store titles whose anti-cheat refuses Linux (the game maker's choice; ROK OS never
+# bypasses anti-cheat). rok-epic shows this on the game's card and before installing.
+# Source: areweanticheatyet.com, checked 2026-12-19; re-check before each release.
+#
+# Columns (tab-separated): Epic app name <TAB> name <TAB> blocked: game (does not start) | online
+602eb4abc8764c87b7f2607a1ef8c18e	VALORANT	game
+Carnation	Tom Clancy's Rainbow Six Siege	game
+Fortnite	Fortnite	game

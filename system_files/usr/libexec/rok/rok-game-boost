@@ -1,0 +1,59 @@
+#!/usr/bin/python3 -I
+# rok-game-boost <pid> — "game mode": hold the Performance power profile while process <pid> runs,
+# like Windows Game Mode. Uses the power-profiles D-Bus API that Bazzite's tuned-ppd provides
+# (Performance = TuneD throughput-performance-bazzite). The hold ends by itself when this helper
+# exits (tuned-ppd drops holds of callers that leave the bus), so a crash cannot leave the PC stuck
+# in Performance. Laptops on battery are left alone. Nothing is changed for the system otherwise.
+import os
+import sys
+import time
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+BUS_NAMES = [("org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles"),
+             ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles")]
+
+
+def on_battery(bus):
+    try:
+        v = bus.call_sync("org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.DBus.Properties",
+                          "Get", GLib.Variant("(ss)", ("org.freedesktop.UPower", "OnBattery")),
+                          GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 5000, None)
+        return bool(v.unpack()[0])
+    except GLib.Error:
+        return False
+
+
+def main():
+    if len(sys.argv) != 2 or not sys.argv[1].isdigit():
+        print("usage: rok-game-boost <pid>", file=sys.stderr)
+        return 2
+    pid = int(sys.argv[1])
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    if on_battery(bus):
+        return 0
+    for name, path in BUS_NAMES:
+        try:
+            bus.call_sync(name, path, name, "HoldProfile",
+                          GLib.Variant("(sss)", ("performance", "Game running", "ROK OS")),
+                          GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 5000, None)
+            break
+        except GLib.Error:
+            continue
+    else:
+        return 0  # no power profiles service: nothing to do
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return 0
+        except PermissionError:
+            pass
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

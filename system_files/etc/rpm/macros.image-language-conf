@@ -1,0 +1,2 @@
+# ROK OS is English only: packages layered later install English translations only.
+%_install_langs en_US:en

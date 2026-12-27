@@ -1,0 +1,9 @@
+[Unit]
+Description=Check new downloads for viruses
+ConditionPathExists=/etc/rok/antivirus-on
+
+[Path]
+PathChanged=%h/Downloads
+
+[Install]
+WantedBy=default.target

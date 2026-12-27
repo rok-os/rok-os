@@ -1,0 +1,12 @@
+# ROK OS: default wallpaper package and Plasma style "ROK Glass" (artwork/theme.py). Bazzite ships AdaptiveTransparency only.
+[AdaptiveTransparency]
+enabled=true
+
+[Theme]
+name=rok
+
+[Wallpapers]
+defaultWallpaperTheme=ROK
+defaultFileSuffix=.jpg
+defaultWidth=3840
+defaultHeight=2160

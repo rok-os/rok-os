@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Welcome to ROK OS
+Exec=rok-welcome --first-login
+Icon=rok-logo
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2
+NoDisplay=true

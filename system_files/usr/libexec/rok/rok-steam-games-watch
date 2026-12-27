@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# rok-steam-games-watch — game mode for Steam games. Started (detached) by rok-steam-setup when Steam
+# starts; one per user (lock). While Steam runs it looks every 5 s for games Steam launched (Steam
+# starts each one under its "reaper" process: "reaper SteamLaunch AppId=<id> ...") and runs
+# rok-game-boost on each, so the PC is on the Performance profile while a game runs (not on battery),
+# exactly like Windows programs started by rok-run. Games whose anti-cheat refuses Linux
+# (/usr/share/rok/compat/anticheat-blocked.tsv) get a notice that says why and what to do.
+# Exits when Steam exits. Costs one pgrep per 5 s.
+set -uo pipefail
+
+LOCK="${XDG_RUNTIME_DIR:-/tmp}/rok-steam-games-watch.lock"
+exec 9>"${LOCK}"
+flock -n 9 || exit 0
+
+BOOST=/usr/libexec/rok/rok-game-boost
+[[ -x "${BOOST}" ]] || exit 0
+
+steam_up() { pgrep -u "$(id -u)" -x steam >/dev/null 2>&1; }
+
+# Steam is starting: wait for it (the very first start downloads the client, a few minutes).
+for ((i = 0; i < 120; i++)); do steam_up && break; sleep 5; done
+steam_up || exit 0
+
+# Games whose anti-cheat refuses Linux: a notice when one starts (why it fails, what to do).
+BLOCKED="${ROK_ANTICHEAT_LIST:-/usr/share/rok/compat/anticheat-blocked.tsv}"
+anticheat_notice() { # anticheat_notice <appid>
+    local id name what line
+    line=$(grep -m1 -P "^$1\t" "${BLOCKED}" 2>/dev/null) || return 0
+    IFS=$'\t' read -r id name what <<<"${line}"
+    command -v notify-send >/dev/null 2>&1 || return 0
+    if [[ "${what}" == online ]]; then
+        notify-send --app-name="ROK OS" --icon=dialog-warning "${name}: online play needs Windows" \
+            "The game's anti-cheat does not allow Linux, so online modes will not connect. Story/offline play works. This is the game maker's choice; ROK OS cannot change it." 9>&-
+    else
+        notify-send --app-name="ROK OS" --icon=dialog-warning "${name} may not start" \
+            "Its anti-cheat does not allow Linux. This is the game maker's choice; ROK OS cannot change it (bypassing it would get your account banned). To play it, use Windows." 9>&-
+    fi
+}
+
+declare -A boosted=()
+while steam_up; do
+    while read -r pid cmd; do
+        [[ -n "${pid}" && -z "${boosted[${pid}]:-}" ]] || continue
+        boosted[${pid}]=1
+        setsid "${BOOST}" "${pid}" >/dev/null 2>&1 9>&- &
+        [[ "${cmd}" =~ AppId=([0-9]+) ]] && anticheat_notice "${BASH_REMATCH[1]}"
+    done < <(pgrep -a -u "$(id -u)" -f '^[^ ]*/reaper SteamLaunch AppId=[0-9]+' 2>/dev/null)
+    # forget games that ended
+    for pid in "${!boosted[@]}"; do kill -0 "${pid}" 2>/dev/null || unset "boosted[${pid}]"; done
+    sleep 5
+done

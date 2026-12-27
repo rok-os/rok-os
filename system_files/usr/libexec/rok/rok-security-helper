@@ -1,0 +1,301 @@
+#!/usr/bin/env bash
+# ROK OS "Device Security" helper (root, started through pkexec by rok-security).
+# Secure Boot: same as Bazzite's `ujust enroll-secure-boot-key` — queue the Universal Blue key
+# (/etc/pki/akmods/certs/akmods-ublue.der, signs Bazzite's kernel and modules) for enrollment with
+# mokutil; the user confirms it once on the blue MOK screen at the next start (password universalblue).
+# Disk encryption: same mechanism as Bazzite's /usr/libexec/luks-enable-tpm2-autounlock (systemd-cryptenroll, TPM2
+# bound to PCR 7+14 = Secure Boot state + enrolled boot keys), without its terminal questions, plus
+# a recovery key. Secrets come on stdin (never on the command line, never logged):
+#   status                          → key=value lines
+#   enable  < password [\n pin]     → TPM2 unlock (old TPM2 slot replaced); pin optional
+#   disable                         → remove TPM2 unlock (the password keeps working)
+#   recovery < password             → new recovery key on stdout (old one removed)
+#   check   < password              → exit 0 if the password opens the disk
+#   secureboot-enroll               → queue the ROK OS (Universal Blue) key for the MOK screen
+#   antivirus off|ondemand|realtime → virus protection mode (ClamAV, see build_files/55-antivirus.sh)
+#   updates pause [days]|resume|now → automatic updates (uupd), see rok-updates-allowed
+#   updates auto on|off             → automatic updates on / off for good ("Check now" still works)
+#   updates night-restart on|off    → restart at night to finish them (rok-update-restart)
+#   domain status|discover|join|leave → company domain (Active Directory), password on stdin
+set -euo pipefail
+export LC_ALL=C
+
+SB_KEY=/etc/pki/akmods/certs/akmods-ublue.der
+SB_PASSWORD=universalblue   # public on purpose (Bazzite docs); it only confirms the enrollment once
+
+sb_key_state() { # enrolled | pending | missing | unsupported
+    [[ -d /sys/firmware/efi ]] || { echo unsupported; return; }
+    [[ -f "${SB_KEY}" ]] || { echo missing; return; }
+    local out; out=$(mokutil --test-key "${SB_KEY}" 2>&1 || true)
+    case "${out}" in
+        *"already enrolled"*) echo enrolled ;;
+        *"enrollment request"*) echo pending ;;
+        *) echo missing ;;
+    esac
+}
+
+root_luks() {
+    # The LUKS partition under the root filesystem (/sysroot on bootc systems).
+    local src
+    src=$(findmnt -nvo SOURCE /sysroot 2>/dev/null || findmnt -nvo SOURCE /)
+    lsblk -nrpso NAME,FSTYPE "${src}" 2>/dev/null | awk '$2 == "crypto_LUKS" {print $1; exit}'
+}
+# LUKS2 header as JSON (the text dump hands token details to plugins and is incomplete when piped).
+meta() { cryptsetup luksDump --dump-json-metadata "$1" 2>/dev/null | tr -d ' \n'; }
+has_token() { [[ "$(meta "$1")" == *"\"type\":\"$2\""* ]]; }
+read_secret() { IFS= read -r "$1" || true; }
+
+# Tests (as root, not through pkexec, which clears the environment): a LUKS device of your choice.
+DEV=${ROK_TEST_LUKS_DEVICE:-$(root_luks)}
+cmd=${1:-status}
+
+if [[ "${cmd}" == status ]]; then
+    echo "encrypted=$([[ -n "${DEV}" ]] && echo yes || echo no)"
+    echo "device=${DEV}"
+    [[ -e /dev/tpmrm0 ]] && echo "tpm=yes" || echo "tpm=no"
+    sb=$(mokutil --sb-state 2>/dev/null | grep -q enabled && echo on || echo off)
+    echo "secureboot=${sb}"
+    echo "secureboot_key=$(sb_key_state)"
+    echo "antivirus=$(cat /etc/rok/antivirus 2>/dev/null || echo off)"
+    db=$(find /var/lib/clamav -maxdepth 1 -name 'daily.c[lv]d' -printf '%TY-%Tm-%Td\n' 2>/dev/null | head -1)
+    echo "antivirus_db=${db}"
+    systemctl is-active -q rok-clamd.service && echo "antivirus_running=yes" || echo "antivirus_running=no"
+    systemctl is-active -q clamav-freshclam-once.service && echo "antivirus_updating=yes" || echo "antivirus_updating=no"
+    # Updates (uupd: daily, staged, applied at the next restart).
+    echo "updates_paused_until=$(cat /etc/rok/updates-paused-until 2>/dev/null)"
+    [[ -e /etc/rok/update-autorestart-off ]] && echo "updates_night_restart=off" || echo "updates_night_restart=on"
+    [[ -e /etc/rok/updates-off ]] && echo "updates_auto=off" || echo "updates_auto=on"
+    { systemctl is-active -q uupd.service || systemctl is-active -q uupd-manual.service; } &&
+        echo "updates_running=yes" || echo "updates_running=no"
+    bootc status --json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    s = json.load(sys.stdin).get("status", {})
+except ValueError:
+    sys.exit(0)
+def ver(e):
+    return (((e or {}).get("image") or {}).get("version") or "") if e else ""
+print("version=" + ver(s.get("booted")))
+print("update_ready=" + ver(s.get("staged")))
+' 2>/dev/null || true
+    if [[ -n "${DEV}" ]]; then
+        has_token "${DEV}" systemd-tpm2 && echo "tpm_unlock=yes" || echo "tpm_unlock=no"
+        has_token "${DEV}" systemd-recovery && echo "recovery_key=yes" || echo "recovery_key=no"
+        [[ "$(meta "${DEV}")" == *'"tpm2-pin":true'* ]] && echo "pin=yes" || echo "pin=no"
+    fi
+    grep -q AuthenticAMD /proc/cpuinfo && echo "cpu=amd" || echo "cpu=other"
+    exit 0
+fi
+
+if [[ "${cmd}" == secureboot-enroll ]]; then
+    case "$(sb_key_state)" in
+        enrolled) echo "already enrolled"; exit 0 ;;
+        pending) echo "ok"; exit 0 ;;
+        unsupported) echo "This PC starts in legacy (BIOS) mode, which has no Secure Boot." >&2; exit 6 ;;
+    esac
+    mokutil --timeout -1 >/dev/null 2>&1 || true   # MOK screen waits for the user
+    printf '%s\n%s\n' "${SB_PASSWORD}" "${SB_PASSWORD}" | mokutil --import "${SB_KEY}" >/dev/null
+    echo "ok"
+    exit 0
+fi
+
+if [[ "${cmd}" == antivirus ]]; then
+    # off | ondemand (scanner starts when needed) | realtime (scanner + on-access checks, ~1 GB RAM)
+    mode=${2:-}
+    av_units_off() { systemctl disable --now "$@" >/dev/null 2>&1 || true; }
+    case "${mode}" in
+    off)
+        av_units_off clamav-clamonacc.service rok-clamd.service rok-clamd.socket rok-clamd-idle.timer clamav-freshclam-once.timer
+        setsebool -P antivirus_can_scan_system 0 2>/dev/null || true
+        rm -f /etc/rok/antivirus-on ;;
+    ondemand|realtime)
+        mkdir -p /etc/rok
+        touch /etc/rok/antivirus-on
+        # SELinux: clamd (antivirus_t) may read the files users pass to it (Fedora's documented boolean;
+        # off by default). Only while protection is on.
+        setsebool -P antivirus_can_scan_system 1
+        systemctl enable --now clamav-freshclam-once.timer >/dev/null
+        # Database first (about 110 MB), in the background; clamd waits for it (ConditionPathExists).
+        [[ -e /var/lib/clamav/main.cvd || -e /var/lib/clamav/main.cld ]] ||
+            systemctl start --no-block clamav-freshclam-once.service
+        systemctl enable --now rok-clamd.socket >/dev/null
+        if [[ "${mode}" == realtime ]]; then
+            # Watch the user folders' mount: /var/home on installer layouts, else all of /var.
+            mp=/var; findmnt -n /var/home >/dev/null 2>&1 && mp=/var/home
+            sed -i -E "s#^OnAccess(MountPath|IncludePath) .*#OnAccessMountPath ${mp}#" /etc/clamd.d/scan.conf
+            av_units_off rok-clamd-idle.timer
+            systemctl enable rok-clamd.service clamav-clamonacc.service >/dev/null
+            systemctl start --no-block clamav-clamonacc.service
+        else
+            av_units_off clamav-clamonacc.service
+            systemctl disable rok-clamd.service >/dev/null 2>&1 || true
+            systemctl enable --now rok-clamd-idle.timer >/dev/null
+        fi ;;
+    *) echo "usage: $0 antivirus off|ondemand|realtime" >&2; exit 2 ;;
+    esac
+    echo "${mode}" > /etc/rok/antivirus.new && mv /etc/rok/antivirus.new /etc/rok/antivirus 2>/dev/null ||
+        { mkdir -p /etc/rok; echo "${mode}" > /etc/rok/antivirus; }
+    echo "ok"
+    exit 0
+fi
+
+if [[ "${cmd}" == updates ]]; then
+    # pause <days> | resume | now   (uupd.service runs daily; rok-updates-allowed honours the pause)
+    case "${2:-}" in
+    pause)
+        days=${3:-7}; [[ "${days}" =~ ^[0-9]+$ ]] && (( days >= 1 && days <= 35 )) || { echo "1-35 days" >&2; exit 2; }
+        mkdir -p /etc/rok
+        date -d "+${days} days" +%Y-%m-%d > /etc/rok/updates-paused-until ;;
+    resume)
+        rm -f /etc/rok/updates-paused-until ;;
+    now)
+        rm -f /etc/rok/updates-paused-until
+        systemctl start --no-block uupd-manual.service ;;
+    auto)   # on | off — automatic updates at all (rok-updates-allowed); "Check now" still works
+        case "${3:-}" in
+            on)  rm -f /etc/rok/updates-off /etc/rok/updates-paused-until ;;
+            off) mkdir -p /etc/rok; touch /etc/rok/updates-off ;;
+            *) echo "usage: $0 updates auto on|off" >&2; exit 2 ;;
+        esac ;;
+    night-restart)   # on | off — rok-update-restart.timer (restart at night when nobody uses the PC)
+        case "${3:-}" in
+            on)  rm -f /etc/rok/update-autorestart-off ;;
+            off) mkdir -p /etc/rok; touch /etc/rok/update-autorestart-off ;;
+            *) echo "usage: $0 updates night-restart on|off" >&2; exit 2 ;;
+        esac ;;
+    *) echo "usage: $0 updates pause [days]|resume|now|auto on|off|night-restart on|off" >&2; exit 2 ;;
+    esac
+    echo "ok"
+    exit 0
+fi
+
+if [[ "${cmd}" == domain ]]; then
+    # Company domain (Active Directory) with realmd + adcli + SSSD (build_files/60-domain.sh).
+    #   domain status                         → domain=<name or empty>, computer=<hostname>
+    #   domain discover <name>                → realm=, server= lines; exit 7 if not found
+    #   domain join <name> <user> <computer> < password
+    #   domain leave
+    valid_domain() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ && "$1" == *.* ]]; }
+    case "${2:-}" in
+    status)
+        echo "domain=$(realm list --name-only 2>/dev/null | head -n1)"
+        echo "computer=$(hostname -s)" ;;
+    discover)
+        name=${3:-}; valid_domain "${name}" || { echo "That is not a domain name (example: company.local)." >&2; exit 2; }
+        out=$(realm discover "${name}" 2>/dev/null) || true
+        [[ -n "${out}" ]] || { echo "No domain called ${name} was found. Check that this PC is on the company network (it must use the company's DNS server)." >&2; exit 7; }
+        echo "realm=$(head -n1 <<<"${out}")"
+        echo "server=$(awk -F': ' '/server-software:/ {print $2; exit}' <<<"${out}")"
+        echo "configured=$(awk -F': ' '/configured:/ {print $2; exit}' <<<"${out}")" ;;
+    join)
+        name=${3:-}; user=${4:-}; computer=${5:-}
+        valid_domain "${name}" || { echo "That is not a domain name (example: company.local)." >&2; exit 2; }
+        [[ "${user}" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo "Type the administrator's user name without the domain (example: administrator)." >&2; exit 2; }
+        [[ "${computer}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,13}[A-Za-z0-9])?$ ]] || { echo "The computer name can have up to 15 letters, digits and dashes." >&2; exit 2; }
+        read_secret pw
+        # Every PC needs its own name in the domain (Windows limit: 15 characters).
+        hostnamectl set-hostname "${computer}"
+        # Kerberos needs the right time.
+        chronyc -a makestep >/dev/null 2>&1 || true
+        if ! printf '%s\n' "${pw}" | realm join --membership-software=adcli --client-software=sssd \
+                --computer-name="${computer}" --user="${user}" "${name}" >/tmp/rok-domain-join.log 2>&1; then
+            msg=$(grep -m1 -iE 'realm:|error|failed|denied|password' /tmp/rok-domain-join.log | sed 's/^ *//')
+            echo "Could not join ${name}. ${msg:-Check the user name and password.}" >&2
+            exit 8
+        fi
+        # Sign in as on Windows: just the user name ("alex"), home in /var/home/alex like local users.
+        conf=/etc/sssd/sssd.conf
+        sed -i -E 's/^use_fully_qualified_names *=.*/use_fully_qualified_names = False/; s#^fallback_homedir *=.*#fallback_homedir = /var/home/%u#' "${conf}"
+        grep -q '^use_fully_qualified_names' "${conf}" || sed -i '/^\[domain\//a use_fully_qualified_names = False' "${conf}"
+        # SSSD checks Group Policy log-on rights per PAM service and denies services it does not know:
+        # Plasma's sign-in screen (plasmalogin, plasmalogin-autologin) and lock screen (kde*) are
+        # interactive log-ons, as on Windows ("Allow log on locally").
+        grep -q '^ad_gpo_map_interactive' "${conf}" ||
+            sed -i '/^\[domain\//a ad_gpo_map_interactive = +plasmalogin, +plasmalogin-autologin, +kde, +kde-fingerprint, +kde-smartcard' "${conf}"
+        chmod 0600 "${conf}"
+        # Domain Admins are administrators on this PC too (as on Windows): sudo and polkit.
+        echo '%domain\ admins ALL=(ALL) ALL' > /etc/sudoers.d/rok-domain-admins
+        chmod 0440 /etc/sudoers.d/rok-domain-admins
+        cat > /etc/polkit-1/rules.d/40-rok-domain-admins.rules <<'RULES'
+// ROK OS: members of the AD group "Domain Admins" are administrators (written by "Work or school").
+polkit.addAdminRule(function (action, subject) {
+    return ["unix-group:wheel", "unix-group:domain admins"];
+});
+RULES
+        # Group Policy (samba-gpupdate + ROK OS templates): Samba needs the domain in smb.conf and
+        # the computer password in its own store; SSSD keeps that store current when it renews it.
+        short=$(adcli info "${name}" 2>/dev/null | awk -F' = ' '/^domain-short/ {print $2; exit}')
+        mkdir -p /etc/samba
+        cat > /etc/samba/smb.conf <<SMB
+# Written by ROK OS "Work or school" (domain member, for Group Policy).
+[global]
+    workgroup = ${short:-${name%%.*}}
+    realm = ${name^^}
+    security = ads
+    kerberos method = secrets and keytab
+SMB
+        grep -q '^ad_update_samba_machine_account_password' "${conf}" ||
+            sed -i '/^\[domain\//a ad_update_samba_machine_account_password = True' "${conf}"
+        adcli update --domain="${name}" --add-samba-data --computer-password-lifetime=0 >/dev/null 2>&1 || true
+        systemctl enable oddjobd.service >/dev/null 2>&1 || true
+        systemctl restart sssd.service oddjobd.service >/dev/null 2>&1 || true
+        systemctl enable --now rok-gpupdate.timer >/dev/null 2>&1 || true
+        systemctl start --no-block rok-gpupdate.service >/dev/null 2>&1 || true
+        rm -f /tmp/rok-domain-join.log
+        echo "ok" ;;
+    leave)
+        systemctl disable --now rok-gpupdate.timer >/dev/null 2>&1 || true
+        # Undo what the company's policies turned on (SSH, USB block, apps), then forget them.
+        rm -f /var/lib/rok/gpo/policies/*.json
+        /usr/libexec/rok/rok-policy-apply >/dev/null 2>&1 || true
+        rm -rf /var/lib/rok/gpo /etc/firefox/policies/policies.json \
+               /var/lib/flatpak/extension/org.mozilla.firefox.systemconfig/x86_64/stable/policies/policies.json
+        realm leave >/dev/null 2>&1 || true
+        rm -f /etc/sudoers.d/rok-domain-admins /etc/polkit-1/rules.d/40-rok-domain-admins.rules /etc/samba/smb.conf
+        echo "ok" ;;
+    *) echo "usage: $0 domain status|discover <name>|join <name> <user> <computer>|leave" >&2; exit 2 ;;
+    esac
+    exit 0
+fi
+
+[[ -n "${DEV}" ]] || { echo "This PC's system disk is not encrypted." >&2; exit 3; }
+
+case "${cmd}" in
+check)
+    read_secret pw
+    printf '%s' "${pw}" | cryptsetup open --test-passphrase --key-file=- "${DEV}" 2>/dev/null || {
+        echo "That password does not open the disk." >&2; exit 4; }
+    ;;
+enable)
+    [[ -e /dev/tpmrm0 ]] || { echo "This PC has no TPM 2.0 security chip (or it is off in the firmware settings)." >&2; exit 5; }
+    read_secret pw; read_secret pin
+    printf '%s' "${pw}" | cryptsetup open --test-passphrase --key-file=- "${DEV}" 2>/dev/null || {
+        echo "That password does not open the disk." >&2; exit 4; }
+    if has_token "${DEV}" systemd-tpm2; then
+        PASSWORD="${pw}" systemd-cryptenroll --wipe-slot=tpm2 "${DEV}" >/dev/null
+    fi
+    if [[ -n "${pin}" ]]; then
+        PASSWORD="${pw}" NEWPIN="${pin}" systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=7+14 \
+            --tpm2-with-pin=yes "${DEV}" >/dev/null
+    else
+        PASSWORD="${pw}" systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=7+14 "${DEV}" >/dev/null
+    fi
+    echo "ok"
+    ;;
+disable)
+    systemd-cryptenroll --wipe-slot=tpm2 "${DEV}" >/dev/null
+    echo "ok"
+    ;;
+recovery)
+    read_secret pw
+    printf '%s' "${pw}" | cryptsetup open --test-passphrase --key-file=- "${DEV}" 2>/dev/null || {
+        echo "That password does not open the disk." >&2; exit 4; }
+    if has_token "${DEV}" systemd-recovery; then
+        PASSWORD="${pw}" systemd-cryptenroll --wipe-slot=recovery "${DEV}" >/dev/null
+    fi
+    # Prints only the key on stdout.
+    PASSWORD="${pw}" systemd-cryptenroll --recovery-key "${DEV}" 2>/dev/null
+    ;;
+*)
+    echo "usage: $0 status|check|enable|disable|recovery|secureboot-enroll|antivirus|updates|domain" >&2; exit 2 ;;
+esac

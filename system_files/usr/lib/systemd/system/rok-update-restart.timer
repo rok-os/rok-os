@@ -1,0 +1,12 @@
+[Unit]
+Description=Restart at night to finish an installed update (ROK OS)
+
+[Timer]
+# After the daily update check (uupd.timer, 04:00 + up to 15 min). Not Persistent: a PC that was
+# off at 05:00 must never restart by itself when it is switched on.
+OnCalendar=*-*-* 05:00:00
+RandomizedDelaySec=20min
+WakeSystem=false
+
+[Install]
+WantedBy=timers.target

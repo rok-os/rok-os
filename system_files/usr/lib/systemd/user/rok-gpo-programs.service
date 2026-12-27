@@ -1,0 +1,11 @@
+[Unit]
+Description=Install programs assigned by the company's Group Policy (ROK OS)
+ConditionPathExists=/var/lib/rok/gpo/programs/list
+After=plasma-workspace.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-gpo-programs
+
+[Install]
+WantedBy=plasma-workspace.target

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# ExecCondition of uupd.service (Universal Blue's daily updater): skip the run while the user paused
+# automatic updates (Device Security > Updates). The pause ends by itself on its date.
+# /etc/rok/updates-paused-until holds a date (YYYY-MM-DD); exit 1 = skip this run.
+# /etc/rok/updates-off: automatic updates switched off for good (Updates > "Automatic updates").
+if [[ -e /etc/rok/updates-off ]]; then
+    echo "automatic updates are switched off"
+    exit 1
+fi
+f=/etc/rok/updates-paused-until
+[[ -f "${f}" ]] || exit 0
+until=$(date -d "$(cat "${f}")" +%s 2>/dev/null) || exit 0
+if (( $(date +%s) < until )); then
+    echo "automatic updates paused until $(cat "${f}")"
+    exit 1
+fi
+rm -f "${f}"
+exit 0

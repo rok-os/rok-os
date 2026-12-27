@@ -1,0 +1,15 @@
+[Unit]
+Description=Make sure the chosen virus protection mode is active (repairs disabled scanner units)
+Documentation=file:///usr/libexec/rok/rok-security-helper
+# Only when protection is on (Device Security → Virus protection).
+ConditionPathExists=/etc/rok/antivirus-on
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# Found on a test PC: mode "On demand" saved but rok-clamd.socket not enabled, so every check said
+# "the scanner is not ready yet". Re-apply the saved mode when its socket is not enabled.
+ExecStart=/bin/sh -c 'm=$(cat /etc/rok/antivirus 2>/dev/null); case "$m" in ondemand|realtime) systemctl is-enabled -q rok-clamd.socket || exec /usr/libexec/rok/rok-security-helper antivirus "$m" ;; esac'
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,3 @@
+# ROK OS: GTK/GNOME apps use the ROK sound theme too (artwork/sounds.py).
+[org.gnome.desktop.sound]
+theme-name='rok'

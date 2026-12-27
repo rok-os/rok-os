@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stop clamd (on-demand mode) when no user scanned anything for 15 minutes. Stamps:
+# /run/rok-av/last-<uid>, touched by rok-av-scan. "Always on" mode never stops it.
+set -euo pipefail
+[[ "$(cat /etc/rok/antivirus 2>/dev/null)" == ondemand ]] || exit 0
+systemctl is-active -q rok-clamd.service || exit 0
+newest=$(find /run/rok-av -maxdepth 1 -name 'last-*' -printf '%T@\n' 2>/dev/null | sort -n | tail -1)
+started=$(date -d "$(systemctl show -p ActiveEnterTimestamp --value rok-clamd.service)" +%s 2>/dev/null || echo 0)
+last=${newest%.*}; last=${last:-0}; (( started > last )) && last=${started}
+if (( $(date +%s) - last > 900 )); then
+    systemctl stop rok-clamd.service
+    echo "virus scanner stopped after 15 idle minutes"
+fi

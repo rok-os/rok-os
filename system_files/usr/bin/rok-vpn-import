@@ -1,0 +1,117 @@
+#!/usr/bin/python3 -I
+"""rok-vpn-import [file] — add a VPN from a file, like double-clicking a VPN profile on Windows.
+
+  .ovpn                    OpenVPN (company VPNs, VPN providers, UniFi OpenVPN server)
+  .conf with [Interface]   WireGuard (UniFi WireGuard VPN server / Teleport file, many routers)
+
+The VPN is saved for the current user only (NetworkManager permission "user:<you>"), so no
+administrator password is needed — the same as adding a VPN in Settings › Network › VPN, where
+FortiGate (Fortinet SSL VPN) is added directly. Nothing connects by itself: the VPN starts only when
+the user turns it on from the network icon next to the clock.
+Without a file it asks for one (kdialog). Test hook: ROK_VPN_NO_DIALOG=1 prints instead of dialogs.
+"""
+import os
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("NM", "1.0")
+from gi.repository import GLib, NM  # noqa: E402
+
+TITLE = "Add a VPN"
+
+
+def dialog(kind, text):
+    if os.environ.get("ROK_VPN_NO_DIALOG"):
+        print(f"{kind}: {text}")
+        return
+    subprocess.run(["kdialog", "--title", TITLE, f"--{kind}", text], stderr=subprocess.DEVNULL)
+
+
+def ask_file():
+    p = subprocess.run(["kdialog", "--title", TITLE, "--getopenfilename", os.path.expanduser("~/Downloads"),
+                        "VPN files (*.ovpn *.conf)"], capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def read_openvpn(path):
+    for info in NM.VpnPluginInfo.list_load():
+        if info.get_service() == "org.freedesktop.NetworkManager.openvpn":
+            return info.load_editor_plugin().import_(path)
+    raise RuntimeError("OpenVPN support is missing from this system. Please report this with: rok-selftest")
+
+
+def read_wireguard(path):
+    # WireGuard names the connection (and its network device) after the file: at most 15 safe characters.
+    base = "".join(c for c in os.path.splitext(os.path.basename(path))[0] if c.isalnum() or c in "_-")[:15]
+    tmpdir = GLib.dir_make_tmp("rok-vpn-XXXXXX")
+    tmp = os.path.join(tmpdir, (base or "wg-vpn") + ".conf")
+    with open(path, "rb") as src, open(tmp, "wb") as dst:
+        dst.write(src.read())
+    try:
+        return NM.conn_wireguard_import(tmp)
+    finally:
+        os.remove(tmp)
+        os.rmdir(tmpdir)
+
+
+def main():
+    path = sys.argv[1] if len(sys.argv) > 1 else ask_file()
+    if not path:
+        return 0
+    if not os.path.isfile(path):
+        dialog("error", f"File not found: {path}")
+        return 1
+    name = os.path.basename(path)
+    try:
+        if path.lower().endswith(".ovpn"):
+            conn = read_openvpn(path)
+        elif path.lower().endswith(".conf"):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                if "[interface]" not in f.read().lower():
+                    dialog("error", f"{name} is not a WireGuard VPN file.")
+                    return 1
+            conn = read_wireguard(path)
+        else:
+            dialog("error", f"{name} is not a VPN file (.ovpn or WireGuard .conf).")
+            return 1
+    except (GLib.Error, RuntimeError, OSError) as e:
+        msg = e.message if isinstance(e, GLib.Error) else str(e)
+        dialog("error", f"{name} could not be read as a VPN.<br><br>{GLib.markup_escape_text(msg)}")
+        return 1
+
+    s_con = conn.get_setting_connection()
+    # The list shows the file's own name ("UniFi Teleport office"); only the WireGuard device name is short.
+    s_con.set_property(NM.SETTING_CONNECTION_ID, os.path.splitext(name)[0])
+    user = os.environ.get("USER") or os.getlogin()
+    s_con.add_permission("user", user, None)          # this user's VPN: no administrator password
+    s_con.set_property(NM.SETTING_CONNECTION_AUTOCONNECT, False)   # on only when the user turns it on
+    if not s_con.get_uuid():
+        s_con.set_property(NM.SETTING_CONNECTION_UUID, NM.utils_uuid_generate())
+
+    client = NM.Client.new(None)
+    loop = GLib.MainLoop()
+    result = {}
+
+    def done(cl, res, _data):
+        try:
+            result["conn"] = cl.add_connection_finish(res)
+        except GLib.Error as e:
+            result["error"] = e.message
+        loop.quit()
+
+    client.add_connection_async(conn, True, None, done, None)
+    loop.run()
+    if "error" in result:
+        dialog("error", f"The VPN could not be added.<br><br>{GLib.markup_escape_text(result['error'])}")
+        return 1
+    added = result["conn"].get_id()
+    dialog("msgbox", f'The VPN "{GLib.markup_escape_text(added)}" was added.<br><br>Turn it on from the network '
+                     "icon next to the clock (VPN section). Change it in Start › VPN connections.")
+    print(f"added: {added}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

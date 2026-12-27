@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Epic Games
+GenericName=Epic Games Store
+Comment=Sign in to Epic Games, install and play your Epic games
+Exec=rok-epic
+Icon=org.rokos.Epic
+Terminal=false
+NoDisplay=true
+Categories=Game;
+Keywords=epic;games;store;hogwarts;fortnite;
+StartupNotify=true

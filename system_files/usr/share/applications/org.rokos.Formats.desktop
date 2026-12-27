@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Date and time formats
+Comment=Choose or type how dates and times are shown (like Region > Additional settings on Windows)
+Keywords=date;time;format;clock;region;regional;short date;long date;24 hour;
+Exec=/usr/bin/rok-formats
+Icon=preferences-system-time
+Categories=Settings;

@@ -1,0 +1,18 @@
+# ROK OS: e-signature tokens and smart-card readers used in Romania (certSIGN, DigiSign, Trans Sped,
+# AlfaSign) can be used by the signed-in user without root: by the Linux PKCS#11 drivers and, when the
+# user adds them in Windows Environment > USB devices, passed to Windows (rootless QEMU needs access).
+# uaccess = only the user at the PC (active seat), like a webcam or a phone.
+# SafeNet / Thales eToken
+SUBSYSTEM=="usb", ATTR{idVendor}=="0529", TAG+="uaccess"
+# Gemalto / Thales IDPrime
+SUBSYSTEM=="usb", ATTR{idVendor}=="08e6", TAG+="uaccess"
+# Feitian (ePass, BioPass)
+SUBSYSTEM=="usb", ATTR{idVendor}=="096e", TAG+="uaccess"
+# Bit4id
+SUBSYSTEM=="usb", ATTR{idVendor}=="25dd", TAG+="uaccess"
+# Watchdata
+SUBSYSTEM=="usb", ATTR{idVendor}=="163c", TAG+="uaccess"
+# ACS smart-card readers
+SUBSYSTEM=="usb", ATTR{idVendor}=="072f", TAG+="uaccess"
+# Identiv / SCM readers
+SUBSYSTEM=="usb", ATTR{idVendor}=="04e6", TAG+="uaccess"

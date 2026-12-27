@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ROK look update
+Comment=Moves an existing desktop to the current ROK look once after an update (keeps your own choices)
+Exec=/usr/libexec/rok/rok-look-update
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2

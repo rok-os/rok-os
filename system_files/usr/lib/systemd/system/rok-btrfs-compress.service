@@ -1,0 +1,13 @@
+[Unit]
+Description=Compress new files on the system disk (btrfs zstd:1)
+Documentation=file:///usr/libexec/rok/rok-btrfs-compress
+# Same setting Fedora's installer writes to fstab; disks made another way (bootc install) lack it.
+After=var.mount local-fs.target bootloader-update.service
+ConditionPathIsMountPoint=/var
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-btrfs-compress
+
+[Install]
+WantedBy=local-fs.target

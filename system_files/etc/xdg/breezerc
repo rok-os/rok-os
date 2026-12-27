@@ -1,0 +1,6 @@
+# ROK OS window frames: a visible outline and a larger shadow, so windows stay apart from each
+# other and from the wallpaper (owner: light mode looked "all white", 2026-12-13).
+[Common]
+OutlineIntensity=OutlineMedium
+ShadowSize=ShadowLarge
+ShadowStrength=230

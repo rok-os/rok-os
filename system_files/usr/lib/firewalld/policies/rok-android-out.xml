@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lets Android apps (zone rok-android) reach the network through this PC. -->
+<policy target="ACCEPT">
+  <short>ROK Android out</short>
+  <description>Android apps can reach the internet and the local network.</description>
+  <ingress-zone name="rok-android"/>
+  <egress-zone name="ANY"/>
+</policy>

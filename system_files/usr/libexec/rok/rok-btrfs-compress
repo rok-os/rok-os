@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Compress new files on the system disk when it is btrfs (zstd, Fedora's default; saves about
+# 15-30% on games and apps for little CPU). Nothing happens on ext4/xfs.
+#  - Mount option for this boot. Other services remount the disk (bootupd, ostree) and that drops
+#    the option, so it is not enough on its own.
+#  - Persistent: the btrfs "compression" property on the folders where apps and games are stored.
+#    New files and folders inherit it, and remounts do not touch it. Set once (stamp file).
+set -euo pipefail
+[[ "$(findmnt -no FSTYPE /var)" == btrfs ]] || exit 0
+
+[[ "$(findmnt -no OPTIONS /var)" == *compress* ]] || mount -o remount,compress=zstd:1 /var || true
+
+STAMP=/var/lib/rok/btrfs-compress-v1
+[[ -e "${STAMP}" ]] && exit 0
+for dir in /var/home /var/lib/flatpak /var/roothome; do
+    [[ -d "${dir}" ]] || continue
+    # Folders only: existing files stay as they are, new ones are compressed.
+    find "${dir}" -xdev -type d -print0 | xargs -0 -r -I{} btrfs property set {} compression zstd 2>/dev/null || true
+done
+mkdir -p "$(dirname "${STAMP}")"
+touch "${STAMP}"

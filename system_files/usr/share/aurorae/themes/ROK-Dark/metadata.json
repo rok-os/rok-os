@@ -1,0 +1,18 @@
+{
+    "KPackageStructure": "KWin/Decoration",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "ROK IT",
+                "Email": ""
+            }
+        ],
+        "Description": "ROK Dark: wide caption buttons on the right, soft shadow, glow line on the active window",
+        "Id": "ROK-Dark",
+        "License": "GPL-3.0-or-later",
+        "Name": "ROK Dark",
+        "Version": "1.0",
+        "Website": "https://rokit.ro"
+    },
+    "X-Plasma-API": "5.0"
+}

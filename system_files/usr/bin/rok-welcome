@@ -1,0 +1,931 @@
+#!/usr/bin/python3 -I
+# rok-welcome — "Welcome to ROK OS": first-login setup (look, weather location, gaming profile).
+# Opens once on first login (/etc/xdg/autostart/rok-welcome.desktop), and any time from the Start
+# menu ("Welcome"). Apps are installed by /usr/libexec/rok/rok-install-apps in its own user unit, so
+# installs continue after this window closes. GTK 4 + libadwaita (already in the base image).
+import glob
+import json
+import os
+import re
+import random
+import subprocess
+import sys
+import threading
+import urllib.parse
+import urllib.request
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gdk, Gio, Gtk  # noqa: E402
+
+APP_ID = "org.rokos.Welcome"
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "rok")
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "rok")
+DONE_FLAG = os.path.join(CONFIG, "welcome-done")
+STATUS = os.path.join(STATE, "install-status")
+INSTALLER = "/usr/libexec/rok/rok-install-apps"
+LOCATOR = "https://open.live.bbc.co.uk/locator/locations?s={}&format=json"
+LOCATOR_GEO = "https://open.live.bbc.co.uk/locator/locations?la={:.3f}&lo={:.3f}&format=json"
+GEOCLUE_AGENT = "/usr/libexec/geoclue-2.0/demos/agent"
+APPROX_METRES = 5000  # worse than this (IP-based, no Wi-Fi) = only a suggestion, never chosen automatically
+FAHRENHEIT_COUNTRIES = {"US", "LR", "MM", "BS", "BZ", "KY", "PW", "FM", "MH"}
+
+# id, title, subtitle, icon, on by default
+GAMING = [
+    ("steam", "Steam", "The biggest PC game store. Ready at once, no download now; uses nothing until opened.",
+     "steam", False),
+    ("epic", "Epic Games", "Your Epic Games library and free games: sign in to Epic, then install and play "
+     "them like on Windows. Nothing to download now.", "applications-games-symbolic", False),
+    ("gog", "GOG", "Your GOG.com games: sign in to GOG, then install and play them like on Windows. "
+     "Nothing to download now.",
+     "applications-games-symbolic", False),
+    ("discord", "Discord", "Chat and voice, with screen sharing that includes sound. About 250 MB.",
+     "user-available-symbolic", False),
+    ("minecraft", "Minecraft Launcher", "The official launcher. Sign in with your Microsoft account. "
+     "Java Edition.", "applications-games-symbolic", False),
+    ("ubisoft", "Ubisoft Connect", "The official app, installed for you. The first Windows store also "
+     "downloads Windows support (about 2 GB).", "applications-games-symbolic", False),
+    ("ea", "EA app", "The official app, installed for you. The first Windows store also "
+     "downloads Windows support (about 2 GB).", "applications-games-symbolic", False),
+    ("battlenet", "Battle.net", "The official app, installed for you; its sign-in window opens when it is "
+     "ready. The first Windows store also downloads Windows support (about 2 GB).",
+     "applications-games-symbolic", False),
+]
+
+# Browsers: Firefox is in the image; the others come from Flathub on this PC (their makers' builds).
+# Firefox can be switched off: it is then hidden from the Start menu for this user (no download saved,
+# it is part of the system), so nobody is pushed to a browser they do not want.
+BROWSERS = [
+    # None is chosen for the user and none comes with the system (owner 2026-12-16: "do not force
+    # Mozilla on people"): the browser picked here is installed now.
+    ("firefox", "Firefox", "Private by default, made by Mozilla. About 300 MB.", "web-browser-symbolic", False),
+    ("chrome", "Google Chrome", "The most used browser. Sign in to get your bookmarks, passwords and extensions. "
+     "About 350 MB.", "web-browser-symbolic", False),
+    ("brave", "Brave", "Blocks ads and trackers by itself; Chrome extensions work. About 300 MB.",
+     "web-browser-symbolic", False),
+    ("edge", "Microsoft Edge", "Familiar from Windows; sign in with your Microsoft account. About 400 MB.",
+     "web-browser-symbolic", False),
+]
+
+# Everyday apps (Flathub, the makers' builds), so a new PC is ready for work without searching.
+# id, title, subtitle, icon, on by default, section
+APPS = [
+    # --- Office
+    ("libreoffice", "LibreOffice", "Documents, spreadsheets and presentations; opens Word, Excel and PowerPoint files. "
+     "About 350 MB.", "applications-office-symbolic", False, "Office"),
+    ("onlyoffice", "ONLYOFFICE", "Office that looks like Microsoft Office (ribbon); keeps Word and Excel layouts best. "
+     "About 420 MB.", "applications-office-symbolic", False, "Office"),
+    ("m365", "Microsoft 365 (web)", "Word, Excel, PowerPoint and Outlook online with your Microsoft account. "
+     "Nothing to download.", "applications-internet-symbolic", False, "Office"),
+    # --- Email and PDF
+    ("thunderbird", "Thunderbird", "Email, calendar and contacts (Gmail, Outlook.com, company mail). About 110 MB.",
+     "mail-unread-symbolic", False, "Email and PDF"),
+    ("okular", "Okular", "Opens PDF files: read, fill in forms, sign and comment. About 40 MB.",
+     "application-pdf-symbolic", False, "Email and PDF"),
+    # --- Chat and calls
+    ("whatsapp", "WhatsApp", "Your WhatsApp chats on the PC; link your phone once. Opens in the browser.",
+     "internet-chat-symbolic", False, "Chat and calls"),
+    ("teams", "Microsoft Teams", "Teams meetings and chat with a work or school account. Opens in the browser.",
+     "camera-video-symbolic", False, "Chat and calls"),
+    ("zoom", "Zoom", "Video meetings. The official app, downloaded from Zoom.",
+     "camera-video-symbolic", False, "Chat and calls"),
+    ("telegram", "Telegram", "Chats, groups and calls. About 130 MB.",
+     "internet-chat-symbolic", False, "Chat and calls"),
+    ("signal", "Signal", "Private chats and calls, linked to your phone. About 160 MB.",
+     "internet-chat-symbolic", False, "Chat and calls"),
+    ("viber", "Viber", "Viber chats and calls, linked to your phone. The official app, downloaded from Viber.",
+     "call-start-symbolic", False, "Chat and calls"),
+    # --- Music and video
+    ("vlc", "VLC", "Plays almost every video and music file, and DVDs. About 60 MB.",
+     "multimedia-player-symbolic", False, "Music and video"),
+    ("spotify", "Spotify", "Music and podcasts. The official app, downloaded from Spotify.",
+     "audio-x-generic-symbolic", False, "Music and video"),
+    # --- Photo, video and sound editing
+    ("gimp", "GIMP", "Edit photos and images, like Photoshop. About 100 MB.",
+     "applications-graphics-symbolic", False, "Photo, video and sound editing"),
+    ("kdenlive", "Kdenlive", "Edit videos: cut, join, add titles and effects. About 110 MB.",
+     "applications-multimedia-symbolic", False, "Photo, video and sound editing"),
+    ("obs", "OBS Studio", "Record the screen or stream to Twitch and YouTube. About 225 MB.",
+     "media-record-symbolic", False, "Photo, video and sound editing"),
+    ("audacity", "Audacity", "Record and edit sound. About 50 MB.",
+     "audio-input-microphone-symbolic", False, "Photo, video and sound editing"),
+    ("handbrake", "HandBrake", "Convert and shrink video files. About 45 MB.",
+     "video-x-generic-symbolic", False, "Photo, video and sound editing"),
+    # --- Remote desktop and remote help
+    ("rdp", "Remote Desktop Connection", "Connect to a Windows PC or server (RDP), like on Windows. "
+     "Built in, nothing to download.", "preferences-desktop-remote-desktop-symbolic", False,
+     "Remote desktop and remote help"),
+    ("anydesk", "AnyDesk", "Get or give remote help with an AnyDesk ID. The official app, downloaded from AnyDesk.",
+     "preferences-desktop-remote-desktop-symbolic", False, "Remote desktop and remote help"),
+    ("rustdesk", "RustDesk", "Free remote help, like TeamViewer. About 40 MB.",
+     "preferences-desktop-remote-desktop-symbolic", False, "Remote desktop and remote help"),
+    # --- VPN (all built in; the switch adds "VPN connections" and "Add a VPN" to Start)
+    ("fortivpn", "FortiGate VPN (Fortinet)", "Connect to a company FortiGate SSL VPN, like FortiClient VPN. "
+     "Built in: Start › VPN connections › + › Fortinet SSL VPN.", "network-vpn-symbolic", False, "VPN"),
+    ("openvpn", "OpenVPN", "Connect with an .ovpn file from your company or VPN provider: double-click the file. "
+     "Built in.", "network-vpn-symbolic", False, "VPN"),
+    ("unifi", "UniFi Endpoint (One-Click VPN)", "Ubiquiti's official app for UniFi One-Click VPN and UniFi "
+     "Identity. Downloaded from Ubiquiti (about 110 MB); asks for the administrator password.",
+     "network-vpn-symbolic", False, "VPN"),
+    ("unifivpn", "WireGuard", "Connect with a WireGuard file (UniFi gateway, routers, VPN providers): "
+     "double-click the file. Built in.", "network-vpn-symbolic", False, "VPN"),
+    # --- Network and IT tools
+    ("putty", "PuTTY", "SSH and serial console to servers, switches and routers. About 4 MB.",
+     "utilities-terminal-symbolic", False, "Network and IT tools"),
+    ("filezilla", "FileZilla", "Copy files to and from servers (FTP, SFTP). About 15 MB.",
+     "folder-remote-symbolic", False, "Network and IT tools"),
+    ("winbox", "WinBox", "Set up MikroTik routers. The official MikroTik app. About 2 MB.",
+     "network-wired-symbolic", False, "Network and IT tools"),
+    ("wireshark", "Wireshark", "See and analyse network traffic. About 60 MB.",
+     "network-wired-symbolic", False, "Network and IT tools"),
+    ("angryip", "Angry IP Scanner", "Find the devices on a network and their IP addresses. About 70 MB.",
+     "network-workgroup-symbolic", False, "Network and IT tools"),
+    # --- Passwords
+    ("bitwarden", "Bitwarden", "Password manager that syncs with your phone and browser. About 215 MB.",
+     "dialog-password-symbolic", False, "Passwords"),
+    ("keepassxc", "KeePassXC", "Password manager in one file on this PC, no account. About 25 MB.",
+     "dialog-password-symbolic", False, "Passwords"),
+    # --- Files and downloads
+    ("dropbox", "Dropbox", "Your Dropbox files in a folder on this PC. The official app, downloaded from Dropbox.",
+     "folder-cloud-symbolic", False, "Files and downloads"),
+    ("qbittorrent", "qBittorrent", "Download torrents, without ads. About 16 MB.",
+     "folder-download-symbolic", False, "Files and downloads"),
+    # --- Programming
+    ("vscode", "Visual Studio Code", "Microsoft's code editor. The official app, downloaded from Microsoft.",
+     "text-editor-symbolic", False, "Programming"),
+    # --- AI assistant
+    ("claude", "Claude", "Anthropic's AI assistant: the Claude app and Claude Code. Windows key + C opens it. "
+     "About 700 MB.", "user-available-symbolic", False, "AI assistant"),
+]
+
+CSS = """
+.rok-hero { font-size: 28pt; font-weight: 600; letter-spacing: 0.02em; }
+.rok-lead { font-size: 12pt; opacity: 0.75; }
+.rok-card { border-radius: 16px; padding: 6px; }
+.rok-card:checked { box-shadow: 0 0 0 3px var(--accent-bg-color); }
+.rok-card picture { border-radius: 12px; }
+.rok-wordmark { font-weight: 600; letter-spacing: 0.06em; }
+"""
+CSS_DARK = """
+:root { --accent-bg-color: #7369bf; --accent-color: #968ae0; --window-bg-color: #1c1b24;
+        --view-bg-color: #16151d; --headerbar-bg-color: #22212b; --card-bg-color: #22212b;
+        --dialog-bg-color: #22212b; --window-fg-color: #ecebf5; --view-fg-color: #ecebf5; }
+"""
+CSS_LIGHT = """
+:root { --accent-bg-color: #776abb; --accent-color: #776abb; --window-bg-color: #e6e4ef;
+        --view-bg-color: #ffffff; --headerbar-bg-color: #d9d6e7; --card-bg-color: #ffffff;
+        --dialog-bg-color: #ffffff; --window-fg-color: #1d1b29; --view-fg-color: #1d1b29; }
+"""
+
+TITLEBAR_CSS = "/usr/share/rok/gtk/titlebar.css"
+
+
+def rok_titlebar(*_):
+    """Square ROK caption buttons, shared by all ROK apps (/usr/share/rok/gtk/titlebar.css)."""
+    display = Gdk.Display.get_default()
+    if display is None or not os.path.exists(TITLEBAR_CSS):
+        return
+    css = Gtk.CssProvider()
+    css.load_from_path(TITLEBAR_CSS)
+    Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
+
+
+def run(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def plasma_script(js):
+    """Run a Plasma desktop script (panel/widget changes) through plasmashell's D-Bus API."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        bus.call_sync("org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell", "evaluateScript",
+                      GLib.Variant("(s)", (js,)), None, Gio.DBusCallFlags.NONE, 10000, None)
+        return True
+    except GLib.Error:
+        return False
+
+
+def timezone_city():
+    """City part of the system time zone, e.g. Europe/Bucharest -> Bucharest."""
+    try:
+        zone = os.path.realpath("/etc/localtime").split("zoneinfo/", 1)[1]
+    except (IndexError, OSError):
+        return ""
+    city = zone.rsplit("/", 1)[-1].replace("_", " ")
+    return "" if city in ("UTC", "GMT", "Universal", "Zulu") or city.startswith("Etc") else city
+
+
+def locate():
+    """Ask GeoClue (the system location service) once; returns (lat, lon, accuracy in metres) or None.
+    KDE has no GeoClue agent, so the stock one runs only for this request and is stopped after;
+    /etc/geoclue/conf.d/90-rok-welcome.conf allows only this app."""
+    agent = None
+    try:
+        agent = subprocess.Popen([GEOCLUE_AGENT], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+    try:
+        import time
+        time.sleep(1)
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+
+        def proxy(path, iface):
+            return Gio.DBusProxy.new_sync(bus, 0, None, "org.freedesktop.GeoClue2", path, iface, None)
+
+        mgr = proxy("/org/freedesktop/GeoClue2/Manager", "org.freedesktop.GeoClue2.Manager")
+        path = mgr.call_sync("GetClient", None, 0, 15000, None).unpack()[0]
+        client = proxy(path, "org.freedesktop.GeoClue2.Client")
+        props = proxy(path, "org.freedesktop.DBus.Properties")
+        iface = "org.freedesktop.GeoClue2.Client"
+        props.call_sync("Set", GLib.Variant("(ssv)", (iface, "DesktopId", GLib.Variant("s", APP_ID))), 0, 5000, None)
+        props.call_sync("Set", GLib.Variant("(ssv)", (iface, "RequestedAccuracyLevel", GLib.Variant("u", 4))),
+                        0, 5000, None)
+        client.call_sync("Start", None, 0, 15000, None)
+        for _ in range(150):  # up to 15 s
+            loc_path = client.get_cached_property("Location")
+            if loc_path and loc_path.unpack() != "/":
+                loc = proxy(loc_path.unpack(), "org.freedesktop.GeoClue2.Location")
+                acc = loc.get_cached_property("Accuracy")
+                coords = (loc.get_cached_property("Latitude").unpack(), loc.get_cached_property("Longitude").unpack(),
+                          acc.unpack() if acc is not None else 1e9)
+                client.call_sync("Stop", None, 0, 5000, None)
+                return coords
+            time.sleep(0.1)
+        client.call_sync("Stop", None, 0, 5000, None)
+    except GLib.Error:
+        pass
+    finally:
+        if agent:
+            agent.terminate()
+    return None
+
+
+def is_installed(key):
+    """Already set up for this user (Flatpak apps; Steam counts unless hidden from the menu)."""
+    web = {"m365": "rok-microsoft365.desktop", "whatsapp": "rok-web-whatsapp.desktop", "teams": "rok-web-teams.desktop",
+           "rdp": "org.kde.krdc.desktop", "fortivpn": "org.rokos.Vpn.desktop", "openvpn": "org.rokos.Vpn.desktop",
+           "unifivpn": "org.rokos.Vpn.desktop"}
+    if key == "unifi":   # layered RPM (rok-unifi-endpoint): installed now or after the next restart
+        return subprocess.run(["rpm", "-q", "unifi-endpoint"], capture_output=True).returncode == 0
+    if key in web:
+        return os.path.exists(os.path.expanduser(f"~/.local/share/applications/{web[key]}"))
+    if key in ("gog", "epic"):
+        name = {"gog": "org.rokos.GOG.desktop", "epic": "org.rokos.Epic.desktop"}[key]
+        return os.path.exists(os.path.expanduser(f"~/.local/share/applications/{name}"))
+    if key == "claude":
+        return bool(glob.glob(os.path.expanduser("~/.local/share/applications/rok-ubuntu-*[Cc]laude*.desktop")))
+    ref = {"firefox": "org.mozilla.firefox", "chrome": "com.google.Chrome", "brave": "com.brave.Browser", "edge": "com.microsoft.Edge",
+           "libreoffice": "org.libreoffice.LibreOffice", "onlyoffice": "org.onlyoffice.desktopeditors",
+           "thunderbird": "org.mozilla.Thunderbird", "okular": "org.kde.okular", "vlc": "org.videolan.VLC",
+           
+           "discord": "dev.vencord.Vesktop",
+           "telegram": "org.telegram.desktop", "signal": "org.signal.Signal", "zoom": "us.zoom.Zoom",
+           "viber": "com.viber.Viber", "spotify": "com.spotify.Client", "gimp": "org.gimp.GIMP",
+           "kdenlive": "org.kde.kdenlive", "obs": "com.obsproject.Studio", "audacity": "org.audacityteam.Audacity",
+           "handbrake": "fr.handbrake.ghb", "bitwarden": "com.bitwarden.desktop",
+           "keepassxc": "org.keepassxc.KeePassXC", "rustdesk": "com.rustdesk.RustDesk",
+           "anydesk": "com.anydesk.Anydesk", "qbittorrent": "org.qbittorrent.qBittorrent",
+           "vscode": "com.visualstudio.code", "putty": "uk.org.greenend.chiark.sgtatham.putty",
+           "filezilla": "org.filezillaproject.Filezilla", "winbox": "com.mikrotik.WinBox",
+           "wireshark": "org.wireshark.Wireshark", "angryip": "org.angryip.ipscan", "dropbox": "com.dropbox.Client",
+           "minecraft": "com.mojang.Minecraft"}.get(key)
+    if ref:
+        return subprocess.run(["flatpak", "info", ref], capture_output=True).returncode == 0
+    # Windows stores (rok-install-apps): their program in the games folder.
+    exe = {"ubisoft": "Ubisoft/Ubisoft Game Launcher/UbisoftConnect.exe",
+           "battlenet": "Battle.net/Battle.net Launcher.exe"}.get(key)
+    # Stores go to the games folder (Proton); older installs may be in the programs folder.
+    for folder in ("games", "windows"):
+        drive_c = os.path.expanduser(f"~/.local/share/rok/{folder}/drive_c")
+        for pf in ("Program Files", "Program Files (x86)"):
+            if exe and os.path.isfile(os.path.join(drive_c, pf, exe)):
+                return True
+            if key == "ea" and glob.glob(os.path.join(drive_c, pf, "Electronic Arts", "**", "EALauncher.exe"),
+                                         recursive=True):
+                return True
+    return False
+
+
+def current_scheme():
+    out = run("kreadconfig6", "--file", "kdeglobals", "--group", "General", "--key", "ColorScheme")
+    return "light" if "Light" in out else "dark"
+
+
+class Welcome(Adw.ApplicationWindow):
+    def __init__(self, app, games_only=False, weather_only=False):
+        super().__init__(application=app,
+                         title="Game Stores" if games_only else "Weather" if weather_only else "Welcome to ROK OS",
+                         default_width=720 if weather_only else 880,
+                         default_height=480 if weather_only else 720)
+        # Start > Game Stores opens only the gaming page and the install progress.
+        self.names = (["games", "done"] if games_only else ["weather"] if weather_only
+                      else ["start", "internet", "pcname", "look", "browser", "apps", "weather", "games", "done"])
+        self.online = False
+        self.place = None  # (name, country name, id, country code)
+        self.weather_confirmed = False
+        self.search_seq = 0
+        self.rows = {}
+        self.status_rows = {}
+
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(self.get_display(), self.css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.apply_palette(current_scheme())
+
+        self.carousel = Adw.Carousel(interactive=False, allow_scroll_wheel=False, vexpand=True)
+        builders = {"start": self.page_start, "internet": self.page_internet, "pcname": self.page_pcname,
+                    "look": self.page_look, "weather": self.page_weather, "browser": self.page_browser, "apps": self.page_apps,
+                    "games": self.page_games, "done": self.page_done}
+        for name in self.names:
+            self.carousel.append(builders[name]())
+
+        self.back = Gtk.Button(label="Back")
+        self.back.connect("clicked", lambda *_: self.go(-1))
+        self.next = Gtk.Button(label="Next", css_classes=["suggested-action", "pill"])
+        self.next.connect("clicked", lambda *_: self.go(+1))
+        dots = Adw.CarouselIndicatorDots(carousel=self.carousel)
+        bar = Gtk.CenterBox(margin_start=24, margin_end=24, margin_top=12, margin_bottom=18)
+        bar.set_start_widget(self.back)
+        bar.set_center_widget(dots)
+        bar.set_end_widget(self.next)
+
+        header = Adw.HeaderBar(show_title=False)
+        header.add_css_class("flat")
+        view = Adw.ToolbarView(content=self.carousel)
+        view.add_top_bar(header)
+        view.add_bottom_bar(bar)
+        self.set_content(view)
+        self.carousel.connect("page-changed", lambda *_: self.update_buttons())
+        self.update_buttons()
+        # Screenshots in tests (no keyboard/mouse input): ROK_WELCOME_PAGE=<n> opens page n.
+        test_page = os.environ.get("ROK_WELCOME_PAGE", "")
+        if test_page.isdigit():
+            GLib.timeout_add(300, self.test_jump, int(test_page))
+        if os.environ.get("ROK_WELCOME_DETECT"):  # test: press "Detect my location"
+            GLib.timeout_add(1500, lambda: self.on_detect(None) or False)
+
+    def test_jump(self, n):
+        self.carousel.scroll_to(self.carousel.get_nth_page(min(n, self.carousel.get_n_pages() - 1)), False)
+        return False
+
+    # ---------- helpers ----------
+    def apply_palette(self, scheme):
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.FORCE_LIGHT if scheme == "light" else Adw.ColorScheme.FORCE_DARK)
+        self.css.load_from_string(CSS + (CSS_LIGHT if scheme == "light" else CSS_DARK))
+
+    def index(self):
+        return round(self.carousel.get_position())
+
+    def name(self):
+        return self.names[self.index()]
+
+    def go(self, step):
+        i = self.index() + step
+        if step > 0 and self.name() == "weather" and self.place:
+            self.weather_confirmed = True
+            self.apply_weather()
+        if step > 0 and self.names == ["weather"]:  # "Change city…" from the taskbar weather
+            self.close()
+            return
+        if step > 0 and self.name() == "pcname" and not self.apply_pc_name():
+            return
+        if step > 0 and self.name() == "games":
+            self.start_installs()
+        if step > 0 and self.name() == "done":
+            self.finish()
+            return
+        i = max(0, min(i, self.carousel.get_n_pages() - 1))
+        self.carousel.scroll_to(self.carousel.get_nth_page(i), True)
+
+    def update_buttons(self):
+        i, name = self.index(), self.name()
+        self.back.set_visible(0 < i and name != "done")
+        self.next.set_label({"start": "Get started", "games": "Install", "done": "Finish"}.get(name, "Next"))
+        self.next.set_sensitive(name != "browser" or bool(getattr(self, "default_keys", None)))
+        if name == "internet":
+            self.next.set_label("Next" if self.online else "Skip")
+        if name == "pcname" and not self.in_domain:
+            self.next.set_sensitive(not self.pc_name_problem(self.pc_entry.get_text().strip()))
+        if name == "weather":
+            self.next.set_label("Next" if self.place else "Skip")
+            if self.names == ["weather"]:
+                self.next.set_label("Save" if self.place else "Cancel")
+
+    @staticmethod
+    def page(title, lead, child=None, icon=None):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=48, margin_end=48,
+                      valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER, width_request=560)
+        if icon:
+            box.append(Gtk.Image(icon_name=icon, pixel_size=128, margin_bottom=12))
+        box.append(Gtk.Label(label=title, css_classes=["rok-hero"], wrap=True, justify=Gtk.Justification.CENTER))
+        box.append(Gtk.Label(label=lead, css_classes=["rok-lead"], wrap=True, justify=Gtk.Justification.CENTER,
+                             max_width_chars=60, margin_bottom=12))
+        if child:
+            box.append(child)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, hexpand=True, vexpand=True)
+        scroll.set_child(box)
+        return scroll
+
+    # ---------- pages ----------
+    def page_start(self):
+        return self.page("Welcome to ROK OS", "Let's set up your PC. It takes about a minute, and you can "
+                         "change everything later in System Settings.", icon="rok-logo")
+
+    def page_internet(self):
+        group = Adw.PreferencesGroup()
+        self.net_row = Adw.ActionRow(title="Checking the connection…", use_markup=False)
+        self.net_icon = Gtk.Image(icon_name="network-wired-disconnected-symbolic", pixel_size=32)
+        self.net_row.add_prefix(self.net_icon)
+        wifi = Gtk.Button(label="Choose a Wi-Fi network…", valign=Gtk.Align.CENTER)
+        wifi.connect("clicked", lambda *_: subprocess.Popen(["kcmshell6", "kcm_networkmanagement"],
+                                                            start_new_session=True))
+        self.net_row.add_suffix(wifi)
+        group.add(self.net_row)
+        self.net_note = Gtk.Label(wrap=True, xalign=0, css_classes=["dim-label"], margin_top=6,
+                                  label="With a network cable it connects by itself. Without internet you can "
+                                        "skip: your apps can be installed later from Start › Welcome.")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.append(group)
+        box.append(self.net_note)
+        try:
+            gi.require_version("NM", "1.0")
+            from gi.repository import NM
+            self.nm = NM.Client.new(None)
+            self.nm.connect("notify::connectivity", lambda *_: self.update_net())
+            self.nm.connect("notify::primary-connection", lambda *_: self.update_net())
+        except (ValueError, ImportError, GLib.Error):
+            self.nm = None
+        GLib.timeout_add_seconds(3, self.poll_net)
+        self.update_net()
+        return self.page("Connect to the internet", "Your apps are downloaded from the internet. Connect now "
+                         "with a cable or Wi-Fi.", box, icon="network-wireless-symbolic")
+
+    def poll_net(self):
+        # NetworkManager re-checks the internet by itself (a forced re-check needs an administrator);
+        # this only reads its current answer.
+        self.update_net()
+        return self.name() in ("start", "internet")   # stop polling once past this page
+
+    def update_net(self):
+        online, how = False, ""
+        if self.nm is not None:
+            from gi.repository import NM
+            online = self.nm.get_connectivity() == NM.ConnectivityState.FULL
+            ac = self.nm.get_primary_connection()
+            how = ac.get_id() if ac else ""
+        else:
+            online = run("nmcli", "networking", "connectivity").strip() == "full"
+        self.online = online
+        if online:
+            self.net_row.set_title(f"Connected to the internet{' — ' + how if how else ''}")
+            self.net_icon.set_from_icon_name("network-transmit-receive-symbolic")
+        else:
+            self.net_row.set_title("Not connected to the internet")
+            self.net_icon.set_from_icon_name("network-wired-disconnected-symbolic")
+        if self.name() == "internet":
+            self.update_buttons()
+        return False
+
+    def page_pcname(self):
+        current = run("hostnamectl", "--static").strip() or run("hostname").strip()
+        generic = current.lower() in ("", "localhost", "localhost.localdomain", "fedora", "bazzite", "rok-os")
+        suggestion = ("ROK-" + "".join(random.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(6))
+                      if generic else current.split(".")[0])
+        self.pc_name_initial = "" if generic else suggestion
+        group = Adw.PreferencesGroup()
+        self.pc_entry = Adw.EntryRow(title="PC name", text=suggestion)
+        self.pc_entry.connect("changed", lambda *_: self.check_pc_name())
+        group.add(self.pc_entry)
+        self.pc_note = Gtk.Label(wrap=True, xalign=0, css_classes=["dim-label"], margin_top=6)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.append(group)
+        box.append(self.pc_note)
+        # A PC in a company domain keeps the name the domain knows it by.
+        self.in_domain = bool(run("realm", "list", "--name-only").strip())
+        if self.in_domain:
+            self.pc_entry.set_sensitive(False)
+            self.pc_note.set_label("This PC is in a company domain: its name is managed by the domain.")
+        else:
+            self.check_pc_name()
+        return self.page("Name this PC", "Other PCs and phones on your network see it by this name, as on Windows.",
+                         box, icon="computer-symbolic")
+
+    def pc_name_problem(self, name):
+        if not name:
+            return "Type a name."
+        if len(name) > 15:
+            return "At most 15 characters (as on Windows)."
+        if not re.fullmatch(r"[A-Za-z0-9-]+", name):
+            return "Use only letters, numbers and hyphens (-), no spaces."
+        if name.startswith("-") or name.endswith("-") or name.isdigit():
+            return "It cannot start or end with a hyphen or be only numbers."
+        return ""
+
+    def check_pc_name(self):
+        problem = self.pc_name_problem(self.pc_entry.get_text().strip())
+        self.pc_note.set_label(problem or "Letters, numbers and hyphens; up to 15 characters. "
+                                          "Changing it asks for the administrator password.")
+        if self.name() == "pcname":
+            self.next.set_sensitive(not problem)
+
+    def apply_pc_name(self):
+        """Set the PC name (hostnamed; polkit asks for the administrator password). False = stay here."""
+        if self.in_domain:
+            return True
+        name = self.pc_entry.get_text().strip()
+        if self.pc_name_problem(name):
+            return False
+        if name == self.pc_name_initial:
+            return True
+        r = subprocess.run(["hostnamectl", "hostname", name], capture_output=True, text=True)
+        if r.returncode != 0:
+            self.pc_note.set_label("The name was not changed (the administrator password is needed). "
+                                   "Try again, or press Next once more to keep the current name.")
+            self.pc_name_initial = name   # a second Next goes on without asking again
+            return False
+        self.pc_name_initial = name
+        return True
+
+    def page_look(self):
+        row = Gtk.Box(spacing=24, halign=Gtk.Align.CENTER)
+        group = None
+        scheme = current_scheme()
+        for key, label in (("dark", "Dark"), ("light", "Light")):
+            folder = "images_dark" if key == "dark" else "images"
+            pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, width_request=240, height_request=150,
+                              file=Gio.File.new_for_path(f"/usr/share/wallpapers/ROK/contents/{folder}/2560x1600.jpg"))
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            inner.append(pic)
+            inner.append(Gtk.Label(label=label))
+            btn = Gtk.ToggleButton(child=inner, css_classes=["rok-card", "flat"], active=(key == scheme))
+            if group:
+                btn.set_group(group)
+            group = group or btn
+            btn.connect("toggled", self.on_scheme, key)
+            row.append(btn)
+        return self.page("Choose your look", "Dark is easier on the eyes at night and in games. "
+                         "Light is clearer in a bright room.", row)
+
+    def on_scheme(self, btn, key):
+        if not btn.get_active():
+            return
+        self.apply_palette(key)
+        # Colours, icons, window borders, application style and GTK apps in one go (also used by
+        # Start > Appearance).
+        subprocess.Popen(["/usr/libexec/rok/rok-look-apply", key], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+
+    def page_weather(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.search = Gtk.SearchEntry(placeholder_text="Type your city, for example Bucharest")
+        self.search.connect("search-changed", self.on_search)
+        self.search.connect("activate", lambda *_: self.pick_first())
+        row = Gtk.Box(spacing=8)
+        self.search.set_hexpand(True)
+        row.append(self.search)
+        self.detect = Gtk.Button(label="Detect my location", icon_name="find-location-symbolic",
+                                 tooltip_text="Uses your internet connection and nearby Wi-Fi to find your city. "
+                                              "Location access is switched off again right after.")
+        self.detect.set_child(Adw.ButtonContent(icon_name="find-location-symbolic", label="Detect my location"))
+        self.detect.connect("clicked", self.on_detect)
+        row.append(self.detect)
+        box.append(row)
+        self.results = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+        self.results.set_visible(False)
+        box.append(self.results)
+        self.unit_row = Adw.ComboRow(title="Temperature", model=Gtk.StringList.new(["Celsius (°C)", "Fahrenheit (°F)"]))
+        self.unit_row.connect("notify::selected", lambda *_: self.weather_confirmed and self.apply_weather())
+        units = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+        units.append(self.unit_row)
+        box.append(units)
+        # Start with the city of the time zone chosen in the installer (Europe/Bucharest -> Bucharest),
+        # so most people only press Next.
+        city = timezone_city()
+        if city:
+            self.search.set_text(city)
+        return self.page("Where are you?", "We picked your city from your time zone. Its weather shows "
+                         "next to the clock. Type another city to change it.", box)
+
+    def on_search(self, entry):
+        text = entry.get_text().strip()
+        self.search_seq += 1
+        seq = self.search_seq
+        if len(text) < 2:
+            self.results.set_visible(False)
+            return
+
+        def worker():
+            try:
+                url = LOCATOR.format(urllib.parse.quote(text))
+                with urllib.request.urlopen(url, timeout=8) as r:
+                    data = json.load(r)
+                found = data.get("response", {}).get("locations", []) or []
+            except (OSError, ValueError):
+                found = None
+            GLib.idle_add(self.show_results, seq, found)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_detect(self, _btn):
+        self.detect.set_sensitive(False)
+        self.detect.set_child(Adw.ButtonContent(icon_name="find-location-symbolic", label="Detecting…"))
+        self.search_seq += 1
+        seq = self.search_seq
+
+        def worker():
+            found = None
+            coords = locate()
+            if coords:
+                try:
+                    url = LOCATOR_GEO.format(coords[0], coords[1])
+                    with urllib.request.urlopen(url, timeout=8) as r:
+                        data = json.load(r)
+                    res = data.get("response", {}).get("results", {}).get("results", []) or []
+                    found = [x for x in res if x.get("placeType") == "settlement"] or res
+                except (OSError, ValueError):
+                    found = None
+            GLib.idle_add(self.detect_done, seq, found, bool(coords), coords[2] if coords else 1e9)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def detect_done(self, seq, found, located, accuracy=1e9):
+        self.detect.set_sensitive(True)
+        self.detect.set_child(Adw.ButtonContent(icon_name="find-location-symbolic", label="Detect my location"))
+        if not located:
+            while (child := self.results.get_first_child()) is not None:
+                self.results.remove(child)
+            self.result_rows = []
+            self.results.append(Adw.ActionRow(title="Your location could not be found",
+                                              subtitle="Type your city instead."))
+            self.results.set_visible(True)
+            return False
+        # Without Wi-Fi, GeoClue only knows the internet provider's location (owner 2026-12-16: "it puts
+        # me in Sinaia"). Then nothing is chosen for the user: they pick from the nearby places or type.
+        if accuracy > APPROX_METRES:
+            self.show_results(seq, found, pick=False)
+            note = Adw.ActionRow(title="Approximate location",
+                                 subtitle="Found from your internet connection, so it can be 50 km or more away. "
+                                          "Choose your city below, or type it above.")
+            note.add_prefix(Gtk.Image(icon_name="dialog-information-symbolic"))
+            self.results.prepend(note)
+            return False
+        self.show_results(seq, found)
+        if found:
+            self.search.handler_block_by_func(self.on_search)
+            self.search.set_text(found[0].get("name", ""))
+            self.search.handler_unblock_by_func(self.on_search)
+            self.on_place(*self.result_rows[0], confirm=True)
+        return False
+
+    def show_results(self, seq, found, pick=True):
+        if seq != self.search_seq:
+            return False
+        while (child := self.results.get_first_child()) is not None:
+            self.results.remove(child)
+        self.result_rows = []
+        if found is None:
+            self.results.append(Adw.ActionRow(title="No internet connection", subtitle="Press Next. You can "
+                                              "choose the city later by clicking the weather on the taskbar."))
+        elif not found:
+            self.results.append(Adw.ActionRow(title="No city found", subtitle="Check the spelling."))
+        for loc in (found or [])[:5]:
+            row = Adw.ActionRow(title=loc.get("name", ""), subtitle=loc.get("container", ""), activatable=True)
+            mark = Gtk.Image(icon_name="object-select-symbolic", visible=False)
+            row.add_suffix(mark)
+            row.connect("activated", lambda _r, l=loc, m=mark: self.on_place(l, m, confirm=True))
+            self.results.append(row)
+            self.result_rows.append((loc, mark))
+        self.results.set_visible(True)
+        if pick:
+            self.pick_first()  # the best match is chosen; another one is a click away
+        return False
+
+    def pick_first(self):
+        if getattr(self, "result_rows", None):
+            self.on_place(*self.result_rows[0])
+
+    def on_place(self, loc, mark, confirm=False):
+        for _loc, m in self.result_rows:
+            m.set_visible(m is mark)
+        self.place = (loc["name"], loc.get("container", ""), loc["id"], loc.get("country", ""))
+        self.unit_row.set_selected(1 if self.place[3] in FAHRENHEIT_COUNTRIES else 0)
+        # The automatic pick is applied when the user moves on (Next); a click applies it at once.
+        if confirm:
+            self.weather_confirmed = True
+            self.apply_weather()
+        self.update_buttons()
+
+    def page_browser(self):
+        group = Adw.PreferencesGroup()
+        for key, title, subtitle, icon, on in BROWSERS:
+            installed = is_installed(key)
+            row = Adw.SwitchRow(title=title, subtitle="Installed" if installed else subtitle,
+                                use_markup=False, active=on or installed, sensitive=not installed)
+            row.add_prefix(Gtk.Image(icon_name=icon, pixel_size=32))
+            row.connect("notify::active", lambda *_: self.update_default_browser())
+            group.add(row)
+            self.rows[key] = row
+        self.default_group = Adw.PreferencesGroup()
+        self.default_row = Adw.ComboRow(title="Default browser",
+                                        subtitle="Opens links from other apps and emails.")
+        self.default_row.add_prefix(Gtk.Image(icon_name="emblem-default-symbolic", pixel_size=32))
+        self.default_group.add(self.default_row)
+        self.default_keys = []
+        self.update_default_browser()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        box.append(group)
+        self.browser_note = Gtk.Label(css_classes=["dim-label"], wrap=True, visible=False, xalign=0)
+        box.append(self.browser_note)
+        box.append(self.default_group)
+        return self.page("Browser", "Pick the browser you want; it is installed now. You can pick more than one.",
+                         box)
+
+    def update_default_browser(self):
+        if not hasattr(self, "default_row"):
+            return
+        keys = [k for k, *_ in BROWSERS if self.rows.get(k) and self.rows[k].get_active()]
+        # A PC needs one browser (help pages, sign-ins, links in emails): Next waits for a choice.
+        self.default_group.set_visible(len(keys) > 1)
+        self.toast_text("" if keys else "Pick at least one browser to go on.")
+        if hasattr(self, "next"):
+            self.update_buttons()
+        old = self.default_keys[self.default_row.get_selected()] if self.default_keys else None
+        self.default_keys = keys
+        names = {k: t for k, t, *_ in BROWSERS}
+        self.default_row.set_model(Gtk.StringList.new([names[k] for k in keys]))
+        # Keep the choice; otherwise Chrome when chosen (what most people know), else the first one.
+        pick = old if old in keys else ("chrome" if "chrome" in keys else (keys[0] if keys else None))
+        if pick:
+            self.default_row.set_selected(keys.index(pick))
+
+    def toast_text(self, text):
+        """Short note under the browser list (Welcome has no toast overlay)."""
+        if hasattr(self, "browser_note"):
+            self.browser_note.set_label(text)
+            self.browser_note.set_visible(bool(text))
+
+    def page_apps(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        groups = {}
+        for key, title, subtitle, icon, on, section in APPS:
+            if section not in groups:
+                groups[section] = Adw.PreferencesGroup(title=section)
+                box.append(groups[section])
+            installed = is_installed(key)
+            row = Adw.SwitchRow(title=title, subtitle="Installed" if installed else subtitle, use_markup=False,
+                                active=on or installed, sensitive=not installed)
+            row.add_prefix(Gtk.Image(icon_name=icon, pixel_size=32))
+            groups[section].add(row)
+            self.rows[key] = row
+        return self.page("Apps for every day", "Pick what you need, by category. Everything is optional and installs in the background. "
+                         "They install in the background; remove any of them later from the app store.", box)
+
+    def page_games(self):
+        group = Adw.PreferencesGroup()
+        for key, title, subtitle, icon, on in GAMING:
+            if key == "steam":  # on if the user chose Steam before (our visible copy exists)
+                own = os.path.expanduser("~/.local/share/applications/steam.desktop")
+                on = os.path.exists(own) and "NoDisplay=true" not in open(own, errors="ignore").read()
+            installed = is_installed(key)
+            row = Adw.SwitchRow(title=title, subtitle="Installed" if installed else subtitle, use_markup=False,
+                                active=on or installed, sensitive=not installed or key == "steam")
+            row.add_prefix(Gtk.Image(icon_name=icon, pixel_size=32))
+            group.add(row)
+            self.rows[key] = row
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        box.append(group)
+        extra = Adw.PreferencesGroup()
+        self.desktop_row = Adw.SwitchRow(title="Put shortcuts on the desktop",
+                                         subtitle="The apps are always in the Start menu as well.", active=True)
+        self.desktop_row.add_prefix(Gtk.Image(icon_name="user-desktop-symbolic", pixel_size=32))
+        extra.add(self.desktop_row)
+        box.append(extra)
+        return self.page("Gaming profile", "Pick the stores and apps you use. They install in the "
+                         "background, and nothing runs until you open it.", box)
+
+    def page_done(self):
+        self.done_group = Adw.PreferencesGroup()
+        self.done_page = self.page("You're all set", "Your apps are installing. Press Finish and use your PC: "
+                                   "a message in the corner tells you when each app is ready.", self.done_group)
+        return self.done_page
+
+    # ---------- actions ----------
+    def apply_weather(self):
+        """Point the taskbar weather (org.rokos.weather) at the chosen city; it updates at once."""
+        if not self.place:
+            return
+        name, country, pid, _ = self.place
+        js = """
+function setWeather(w) {
+    w.currentConfigGroup = ["General"];
+    w.writeConfig("placeId", %(pid)s);
+    w.writeConfig("placeName", %(display)s);
+    w.writeConfig("fahrenheit", %(fahrenheit)s);
+    w.reloadConfig();
+}
+var found = false;
+panels().forEach(function (p) { p.widgets().forEach(function (w) {
+    if (w.type == "org.rokos.weather") { found = true; setWeather(w); }
+}); });
+if (!found && panels().length > 0) setWeather(panels()[0].addWidget("org.rokos.weather"));
+""" % {"pid": json.dumps(str(pid)), "display": json.dumps(f"{name}, {country}"),
+       "fahrenheit": "true" if self.unit_row.get_selected() == 1 else "false"}
+        plasma_script(js)
+
+    def start_installs(self):
+        if not self.online and getattr(self, "nm", None) is not None:
+            self.update_net()
+        if not self.online:
+            self.done_group.add(Adw.ActionRow(title="No internet connection", use_markup=False,
+                                              subtitle="Nothing was installed. Connect to the internet, then "
+                                                       "open Start › Welcome to install your apps."))
+            return
+        browsers = [k for k, *_ in BROWSERS if k in self.rows and self.rows[k].get_active()
+                    and not is_installed(k)]
+        apps = [k for k, *_ in APPS if k in self.rows and self.rows[k].get_active() and not is_installed(k)]
+        chosen = browsers + apps + [k for k, *_ in GAMING if self.rows[k].get_active()
+                                    and (k == "steam" or not is_installed(k))]
+        args = [] if "steam" in chosen else ["--no-steam"]
+        if getattr(self, "default_keys", None):
+            args += ["--default-browser", self.default_keys[self.default_row.get_selected()]]
+        if self.desktop_row.get_active():
+            args.append("--desktop")
+        args += [k for k in chosen if k != "steam"]
+        if "steam" in chosen:
+            args.append("steam")
+        titles = {k: t for k, t, *_ in GAMING + BROWSERS + APPS}
+        for key in chosen:
+            row = Adw.ActionRow(title=titles[key], use_markup=False)
+            spinner = Adw.Spinner()
+            row.add_suffix(spinner)
+            self.done_group.add(row)
+            self.status_rows[key] = (row, spinner)
+        if not chosen:
+            self.done_group.add(Adw.ActionRow(title="No apps chosen", subtitle="Add game stores any time "
+                                              "from Start → Game Stores."))
+        try:
+            os.makedirs(STATE, exist_ok=True)
+            open(STATUS, "w").close()
+        except OSError:
+            pass
+        subprocess.Popen(["systemd-run", "--user", "--collect", "--quiet", "--unit=rok-install-apps",
+                          "-E", "WAYLAND_DISPLAY", "-E", "DISPLAY", INSTALLER, *args],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        GLib.timeout_add_seconds(1, self.poll)
+
+    def poll(self):
+        try:
+            lines = open(STATUS).read().splitlines()
+        except OSError:
+            lines = []
+        states = dict(line.split("\t", 1) for line in lines if "\t" in line)
+        for key, (row, spinner) in self.status_rows.items():
+            st, _, part = states.get(key, "waiting").partition(" ")
+            text = {"waiting": "Waiting for the apps above",
+                    "installing": f"Downloading and installing… part {part}" if part else "Installing…",
+                    "done": "Ready — open it from the Start menu",
+                    "failed": "Not installed — check the internet connection",
+                    "opened": "The installer window is open"}.get(st, st)
+            row.set_subtitle(text)
+            if st in ("done", "opened", "failed") and spinner.get_visible():
+                spinner.set_visible(False)
+                row.add_suffix(Gtk.Image(icon_name="emblem-ok-symbolic" if st != "failed"
+                                         else "dialog-warning-symbolic"))
+        return any(states.get(k, "waiting").split(" ")[0] in ("waiting", "installing") for k in self.status_rows)
+
+    def finish(self):
+        try:
+            os.makedirs(CONFIG, exist_ok=True)
+            open(DONE_FLAG, "w").close()
+        except OSError:
+            pass
+        self.close()
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.connect("startup", rok_titlebar)
+
+    def do_command_line(self, cmd):
+        args = cmd.get_arguments()[1:]
+        if "--first-login" in args and os.path.exists(DONE_FLAG):
+            return 0
+        win = self.get_active_window() or Welcome(self, games_only="--games" in args,
+                                                  weather_only="--weather" in args)
+        win.present()
+        return 0
+
+    def do_activate(self):
+        win = self.get_active_window() or Welcome(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    raise SystemExit(App().run(sys.argv))

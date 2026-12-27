@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Appearance
+GenericName=Dark or light mode
+Comment=Switch between dark and light mode for the taskbar, windows and apps
+Exec=rok-appearance
+Icon=preferences-desktop-theme-global
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=dark mode;light mode;theme;colours;colors;personalize;personalise;night;
+StartupNotify=true

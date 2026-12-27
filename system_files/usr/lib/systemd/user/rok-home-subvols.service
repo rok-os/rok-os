@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep game libraries and caches out of restore points
+Documentation=file:///usr/libexec/rok/rok-home-subvols
+Before=graphical-session-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-home-subvols
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Company Wi-Fi and wired 802.1X from Group Policy (ROK OS)
+ConditionPathExists=/etc/krb5.keytab
+After=plasma-workspace.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-gpo-network
+
+[Install]
+WantedBy=plasma-workspace.target

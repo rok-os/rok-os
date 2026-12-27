@@ -1,0 +1,285 @@
+#!/usr/bin/python3 -I
+# rok-apps — "Apps & features", as on Windows: every installed program in one list, with its size and
+# an Uninstall button that uses the right uninstaller:
+#   Windows programs and games  → the program's own uninstaller (from the Windows registry of the
+#                                 programs / games folder, like Windows' list), run with rok-run
+#   Linux programs              → rok-install --remove (AppImage, .rpm/.deb/Arch box, archive, snap)
+#   Apps from Software          → flatpak uninstall
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gio, Gtk  # noqa: E402
+
+APP_ID = "org.rokos.Apps"
+HOME = os.path.expanduser("~")
+DATA = os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local", "share"))
+PREFIXES = {"windows": os.path.join(DATA, "rok", "windows"), "games": os.path.join(DATA, "rok", "games")}
+RECORDS = os.path.join(DATA, "rok", "linux-apps")
+HIDDEN_WIN = re.compile(r"^(wine (mono|gecko)|microsoft visual c\+\+ \d{4}.*redistributable.*|"
+                        r"microsoft \.net.*|directx.*|vulkan run ?time.*)", re.I)
+
+
+def human(n):
+    if not n:
+        return ""
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit in ("bytes", "KB") else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def reg_unescape(v):
+    return v.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def read_uninstall_keys(reg_file):
+    """Uninstall entries of a Wine registry file (system.reg / user.reg)."""
+    entries, cur = {}, None
+    try:
+        with open(reg_file, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if line.startswith("["):
+                    m = re.match(r'^\[Software\\\\(?:Wow6432Node\\\\)?Microsoft\\\\Windows\\\\CurrentVersion'
+                                 r'\\\\Uninstall\\\\([^\]]+)\]', line, re.I)
+                    cur = entries.setdefault(m.group(1), {}) if m else None
+                    continue
+                if cur is None or not line.startswith('"'):
+                    continue
+                m = re.match(r'^"([^"]+)"=(?:str\(\d\):)?"(.*)"$', line)
+                if m:
+                    cur[m.group(1)] = reg_unescape(m.group(2))
+                    continue
+                m = re.match(r'^"([^"]+)"=dword:([0-9a-fA-F]+)$', line)
+                if m:
+                    cur[m.group(1)] = int(m.group(2), 16)
+    except OSError:
+        pass
+    return entries
+
+
+def windows_apps():
+    apps = []
+    for kind, prefix in PREFIXES.items():
+        seen = set()
+        for reg in ("system.reg", "user.reg"):
+            for key, v in read_uninstall_keys(os.path.join(prefix, reg)).items():
+                name = v.get("DisplayName", "").strip()
+                cmd = v.get("UninstallString", "")
+                if not name or not cmd or v.get("SystemComponent") == 1 or v.get("ParentKeyName"):
+                    continue
+                if HIDDEN_WIN.match(name) or name.lower() in seen:
+                    continue
+                seen.add(name.lower())
+                apps.append({"source": "game" if kind == "games" else "windows", "name": name,
+                             "publisher": v.get("Publisher", ""), "version": v.get("DisplayVersion", ""),
+                             "size": int(v.get("EstimatedSize", 0) or 0) * 1024, "uninstall": cmd,
+                             "prefix": prefix, "key": key})
+    return apps
+
+
+def linux_apps():
+    apps = []
+    for p in glob.glob(os.path.join(RECORDS, "*.json")):
+        try:
+            with open(p) as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            continue
+        where = {"appimage": "AppImage", "rpm": "Fedora box", "deb": "Ubuntu box", "arch": "Arch box",
+                 "archive": "Applications folder", "snap": "Snap package", "script": "Installer script",
+                 "flatpakref": "Flatpak", "flatpak": "Flatpak"}.get(rec.get("kind"), "")
+        size = 0
+        for key in ("folder", "file"):
+            if rec.get(key) and os.path.exists(rec[key]):
+                size = dir_size(rec[key])
+        apps.append({"source": "linux", "name": rec.get("name", rec["id"]), "publisher": where,
+                     "version": "", "size": size, "record": rec["id"], "menu": (rec.get("menu") or [None])[0]})
+    return apps
+
+
+def dir_size(path):
+    if os.path.isfile(path):
+        return os.path.getsize(path)
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def flatpak_apps(skip_ids):
+    try:
+        out = subprocess.run(["flatpak", "list", "--app", "--columns=application,name,installation,size,version"],
+                             capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    apps = []
+    for line in out.splitlines():
+        p = line.split("\t")
+        if len(p) < 4 or p[0] in skip_ids:
+            continue
+        apps.append({"source": "flatpak", "name": p[1] or p[0], "publisher": "Software (Flathub)",
+                     "version": p[4] if len(p) > 4 else "", "size": parse_size(p[3]), "app_id": p[0],
+                     "scope": "--system" if p[2] == "system" else "--user"})
+    return apps
+
+
+def parse_size(text):
+    m = re.match(r"([\d.,]+)\s*([kMGT]?B)", text.replace("\xa0", " "))
+    if not m:
+        return 0
+    n = float(m.group(1).replace(",", "."))
+    return int(n * {"B": 1, "kB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12}[m.group(2)])
+
+
+def all_apps():
+    lin = linux_apps()
+    # Flatpaks installed through "Install a Program" are listed once, as Linux programs.
+    recorded = set()
+    for p in glob.glob(os.path.join(RECORDS, "*.json")):
+        try:
+            with open(p) as f:
+                r = json.load(f)
+            if r.get("app_id"):
+                recorded.add(r["app_id"])
+        except (OSError, ValueError):
+            pass
+    apps = windows_apps() + lin + flatpak_apps(recorded)
+    return sorted(apps, key=lambda a: a["name"].lower())
+
+
+SOURCE_LABEL = {"windows": "Windows program", "game": "Windows game", "linux": "Linux program",
+                "flatpak": "App from Software"}
+SOURCE_ICON = {"windows": "application-x-ms-dos-executable", "game": "input-gaming",
+               "linux": "application-x-executable", "flatpak": "system-software-install"}
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Apps & features", default_width=720, default_height=720)
+        self.apps = []
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        self.toasts = Adw.ToastOverlay()
+        tv.set_content(self.toasts)
+        self.set_content(tv)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                      margin_top=12, margin_bottom=12, margin_start=18, margin_end=18)
+        self.search = Gtk.SearchEntry(placeholder_text="Search installed apps")
+        self.search.connect("search-changed", lambda *_: self.refill())
+        box.append(self.search)
+        self.summary = Gtk.Label(xalign=0)
+        self.summary.add_css_class("dim-label")
+        box.append(self.summary)
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.list.add_css_class("boxed-list")
+        box.append(self.list)
+        sc = Gtk.ScrolledWindow(child=box, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.toasts.set_child(sc)
+        self.load()
+
+    def load(self):
+        self.summary.set_text("Looking for installed apps…")
+
+        def work():
+            apps = all_apps()
+            GLib.idle_add(self.loaded, apps)
+        threading.Thread(target=work, daemon=True).start()
+
+    def loaded(self, apps):
+        self.apps = apps
+        self.refill()
+        return False
+
+    def refill(self):
+        while (row := self.list.get_first_child()):
+            self.list.remove(row)
+        q = self.search.get_text().strip().lower()
+        shown = [a for a in self.apps if not q or q in a["name"].lower() or q in a.get("publisher", "").lower()]
+        total = sum(a["size"] for a in shown)
+        self.summary.set_text(f"{len(shown)} apps" + (f" · {human(total)}" if total else ""))
+        for a in shown:
+            sub = " · ".join(x for x in (SOURCE_LABEL[a["source"]], a.get("publisher"), a.get("version") and
+                                         "Version " + a["version"], human(a["size"])) if x)
+            row = Adw.ActionRow(title=GLib.markup_escape_text(a["name"]), subtitle=GLib.markup_escape_text(sub))
+            row.add_prefix(Gtk.Image(icon_name=SOURCE_ICON[a["source"]], pixel_size=32))
+            b = Gtk.Button(label="Uninstall", valign=Gtk.Align.CENTER)
+            b.connect("clicked", lambda _b, app=a: self.ask(app))
+            row.add_suffix(b)
+            self.list.append(row)
+        if not shown:
+            self.list.append(Adw.ActionRow(title="No apps found"))
+
+    def ask(self, a):
+        d = Adw.AlertDialog(heading=f"Uninstall {a['name']}?",
+                            body="The program and its files are removed. Your own documents are kept."
+                            + (" Its uninstaller may open and ask a few questions." if a["source"] in ("windows", "game") else ""))
+        d.add_response("cancel", "Cancel")
+        d.add_response("uninstall", "Uninstall")
+        d.set_response_appearance("uninstall", Adw.ResponseAppearance.DESTRUCTIVE)
+        d.connect("response", lambda _d, r: r == "uninstall" and self.uninstall(a))
+        d.present(self)
+
+    def uninstall(self, a):
+        self.toasts.add_toast(Adw.Toast(title=f"Uninstalling {a['name']}…"))
+
+        def work():
+            ok = True
+            try:
+                if a["source"] in ("windows", "game"):
+                    # The program's own uninstaller, through rok-run, in its own folder and runtime.
+                    bat = os.path.join(a["prefix"], "drive_c", "rok-uninstall.bat")
+                    with open(bat, "w", newline="\r\n") as f:
+                        f.write("@echo off\n" + a["uninstall"] + "\n")
+                    env = dict(os.environ)
+                    if a["source"] == "game":
+                        env["ROK_FORCE_GAME"] = "1"
+                    subprocess.run(["rok-run", bat], env=env, timeout=3600)
+                    os.remove(bat)
+                    still = any(x["name"] == a["name"] and x["prefix"] == a["prefix"] for x in windows_apps())
+                    ok = not still
+                elif a["source"] == "linux":
+                    ok = subprocess.run(["rok-install", "--remove", a["record"]], timeout=1800).returncode == 0
+                else:
+                    ok = subprocess.run(["flatpak", "uninstall", a["scope"], "-y", "--noninteractive", a["app_id"]],
+                                        timeout=1800).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                ok = False
+            GLib.idle_add(self.done, a, ok)
+        threading.Thread(target=work, daemon=True).start()
+
+    def done(self, a, ok):
+        self.toasts.add_toast(Adw.Toast(title=f"{a['name']} was uninstalled." if ok else
+                                        f"{a['name']} was not uninstalled (cancelled or failed)."))
+        self.load()
+        return False
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_activate(self):
+        (self.props.active_window or Window(self)).present()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--list":  # tests / support: print the list
+        for a in all_apps():
+            print(f"{a['source']:8} {a['name']} | {a.get('publisher', '')} | {human(a['size'])} | "
+                  f"{a.get('uninstall') or a.get('record') or a.get('app_id')}")
+        sys.exit(0)
+    sys.exit(App().run(sys.argv))

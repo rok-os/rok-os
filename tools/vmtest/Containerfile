@@ -1,0 +1,10 @@
+# TEST ONLY: ROK OS image + access for automated tests in the owner's Hyper-V VM. Never shipped.
+# Everything is applied once at first boot as local state (/etc, /var), so it survives
+# `bootc upgrade` to the real image from the local registry.
+ARG BASE=192.0.2.10:5000/rok-os:testing
+FROM ${BASE}
+COPY rok-vmtest-setup.service /usr/lib/systemd/system/
+COPY rok-vmtest-setup /usr/libexec/rok/
+RUN chmod 0755 /usr/libexec/rok/rok-vmtest-setup && \
+    systemctl enable rok-vmtest-setup.service && \
+    bootc container lint

@@ -1,0 +1,23 @@
+#!/usr/bin/bash
+# rok-subid <uid> — give a user a range of sub-UIDs/GIDs (/etc/subuid, /etc/subgid) if they have none.
+# Rootless containers (Distrobox app boxes, Podman) need one. useradd adds it for local users, but
+# Active Directory users (sssd) never go through useradd, so their containers fail. Run as root by
+# user@.service (ExecStartPre=+) before the user's session manager starts. Idempotent.
+set -euo pipefail
+uid=${1:?uid}
+[[ "${uid}" =~ ^[0-9]+$ ]] || exit 0
+(( uid >= 1000 )) || exit 0
+name=$(getent passwd "${uid}" | cut -d: -f1) || exit 0
+[[ -n "${name}" ]] || exit 0
+COUNT=65536
+exec 9>/run/rok-subid.lock
+flock 9
+for f in /etc/subuid /etc/subgid; do
+    touch "${f}"
+    if grep -qE "^(${name}|${uid}):" "${f}"; then
+        continue
+    fi
+    # Next free range after the highest one in use (never below useradd's default start).
+    next=$(awk -F: 'BEGIN { m = 524288 } { e = $2 + $3; if (e > m) m = e } END { print m }' "${f}")
+    printf '%s:%s:%s\n' "${name}" "${next}" "${COUNT}" >> "${f}"
+done

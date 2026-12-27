@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Apps & features
+GenericName=Uninstall programs
+Comment=All installed programs (Windows, Linux, Software) with their size; uninstall any of them
+Exec=rok-apps
+Icon=preferences-system-applications
+Terminal=false
+Categories=Settings;System;
+Keywords=uninstall;remove;programs;add or remove programs;apps;features;

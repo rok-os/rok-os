@@ -1,0 +1,13 @@
+[Unit]
+Description=Turn on automatic restore points of user folders (btrfs snapshots)
+Documentation=file:///usr/libexec/rok/rok-snapshots-setup
+After=local-fs.target var-home.mount
+ConditionPathExists=!/etc/snapper/configs/home
+ConditionPathIsDirectory=/var/home
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-snapshots-setup
+
+[Install]
+WantedBy=multi-user.target

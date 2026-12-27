@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Welcome
+GenericName=Set up ROK OS
+Comment=Choose your look, weather city and gaming apps
+Exec=rok-welcome
+Icon=rok-logo
+Categories=System;Settings;
+Keywords=setup;first;welcome;gaming;profile;weather;steam;epic;gog;discord;minecraft;
+StartupNotify=true

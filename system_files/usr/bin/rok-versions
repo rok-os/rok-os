@@ -1,0 +1,289 @@
+#!/usr/bin/python3 -I
+# rok-versions — "Previous Versions": restore older versions of a file or folder from the automatic
+# restore points of the user folders (snapper config "home", see /usr/libexec/rok/rok-snapshots-setup).
+# Opened from Dolphin: right-click > "Restore previous versions" (kio service menu).
+# Restore points are read-only btrfs snapshots under /var/home/.snapshots/<n>/snapshot; every file in
+# them keeps its own permissions, so this runs as the user and needs no root.
+#   Open       — opens the old version (read-only) with its usual app / in the file manager
+#   Restore    — current version goes to the Trash, the old one takes its place (reversible)
+#   Copy to…   — saves the old version in a folder you choose
+import datetime
+import os
+import re
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gdk, Gio, Gtk  # noqa: E402
+
+APP_ID = "org.rokos.Versions"
+HOME_ROOT = "/var/home"
+SNAPDIR = "/var/home/.snapshots"
+CONFIG = "/etc/snapper/configs/home"
+
+# Same palette as rok-welcome (docs/DESIGN.md).
+CSS_DARK = """
+:root { --accent-bg-color: #7369bf; --accent-color: #968ae0; --window-bg-color: #1c1b24;
+        --view-bg-color: #16151d; --headerbar-bg-color: #22212b; --card-bg-color: #22212b;
+        --dialog-bg-color: #22212b; --window-fg-color: #ecebf5; --view-fg-color: #ecebf5; }
+"""
+CSS_LIGHT = """
+:root { --accent-bg-color: #776abb; --accent-color: #776abb; --window-bg-color: #e6e4ef;
+        --view-bg-color: #ffffff; --headerbar-bg-color: #d9d6e7; --card-bg-color: #ffffff;
+        --dialog-bg-color: #ffffff; --window-fg-color: #1d1b29; --view-fg-color: #1d1b29; }
+"""
+
+TITLEBAR_CSS = "/usr/share/rok/gtk/titlebar.css"
+
+
+def rok_titlebar(*_):
+    """Square ROK caption buttons, shared by all ROK apps (/usr/share/rok/gtk/titlebar.css)."""
+    display = Gdk.Display.get_default()
+    if display is None or not os.path.exists(TITLEBAR_CSS):
+        return
+    css = Gtk.CssProvider()
+    css.load_from_path(TITLEBAR_CSS)
+    Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
+
+
+def current_scheme():
+    try:
+        out = subprocess.run(["kreadconfig6", "--file", "kdeglobals", "--group", "General",
+                              "--key", "ColorScheme"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    return "light" if "Light" in out else "dark"
+
+
+def human_size(n):
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def when(dt):
+    """'Today, 14:00' / 'Yesterday, 09:00' / 'Mon 8 Dec, 14:00' (local time)."""
+    today = datetime.date.today()
+    hm = dt.strftime("%H:%M")
+    if dt.date() == today:
+        return f"Today, {hm}"
+    if dt.date() == today - datetime.timedelta(days=1):
+        return f"Yesterday, {hm}"
+    day = dt.strftime("%a %-d %b")
+    return f"{day} {dt.year}, {hm}" if dt.year != today.year else f"{day}, {hm}"
+
+
+def snapshots():
+    """[(number, local datetime)], newest first. Dates in info.xml are UTC."""
+    out = []
+    try:
+        names = os.listdir(SNAPDIR)
+    except OSError:
+        return out
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join(SNAPDIR, name, "info.xml"), encoding="utf-8") as f:
+                m = re.search(r"<date>([^<]+)</date>", f.read())
+            utc = datetime.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+            local = utc.replace(tzinfo=datetime.timezone.utc).astimezone()
+        except (OSError, AttributeError, ValueError):
+            continue
+        out.append((int(name), local))
+    return sorted(out, reverse=True)
+
+
+def not_covered_reason(path):
+    """None if restore points cover this path, else a sentence for the user."""
+    if not os.path.exists(CONFIG):
+        return "Restore points are off on this PC. They need ROK OS installed with its standard disk layout."
+    if path != HOME_ROOT and not path.startswith(HOME_ROOT + "/"):
+        return "Restore points cover your personal folders (Home). This item is outside them."
+    # Game libraries and caches are their own btrfs subvolumes (rok-home-subvols) and are left out.
+    p = path if os.path.isdir(path) else os.path.dirname(path)
+    while p.startswith(HOME_ROOT + "/"):
+        try:
+            if os.stat(p).st_ino == 256 and os.path.dirname(p) != HOME_ROOT:
+                return (f"“{os.path.basename(p)}” is left out of restore points on purpose (games and "
+                        "temporary files change a lot and would fill the disk).")
+        except OSError:
+            pass
+        p = os.path.dirname(p)
+    return None
+
+
+def versions(path):
+    """Old versions of path, newest first: [(number, datetime, snapshot path, stat)].
+    Files: only versions that differ from the current one and from each other (size + modified time).
+    Folders: every restore point that has the folder."""
+    rel = os.path.relpath(path, HOME_ROOT)
+    try:
+        cur = os.stat(path)
+        last = (cur.st_size, int(cur.st_mtime))
+    except OSError:
+        last = None
+    is_dir = os.path.isdir(path)
+    found = []
+    for num, dt in snapshots():
+        old = os.path.join(SNAPDIR, str(num), "snapshot", rel)
+        try:
+            st = os.stat(old)
+        except OSError:
+            continue
+        if not is_dir:
+            key = (st.st_size, int(st.st_mtime))
+            if key == last:
+                continue
+            last = key
+        found.append((num, dt, old, st))
+    return found
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app, path):
+        self.path = os.path.realpath(path)
+        self.name = os.path.basename(self.path) or self.path
+        self.is_dir = os.path.isdir(self.path)
+        super().__init__(application=app, title=f"Previous Versions — {self.name}",
+                         default_width=640, default_height=480)
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS_LIGHT if current_scheme() == "light" else CSS_DARK)
+        Gtk.StyleContext.add_provider_for_display(self.get_display(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.FORCE_LIGHT if current_scheme() == "light" else Adw.ColorScheme.FORCE_DARK)
+
+        self.toasts = Adw.ToastOverlay()
+        view = Adw.ToolbarView(content=self.toasts)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_content(view)
+        self.build()
+
+    def build(self):
+        reason = not_covered_reason(self.path)
+        found = [] if reason else versions(self.path)
+        if reason or not found:
+            status = Adw.StatusPage(
+                icon_name="document-open-recent-symbolic", title="No previous versions",
+                description=reason or (
+                    "There is no older version of this item yet. Restore points are made every hour "
+                    "and kept for up to 4 weeks; older ones are removed when the disk gets full."))
+            self.toasts.set_child(status)
+            return
+
+        page = Adw.PreferencesPage()
+        kind = "folder" if self.is_dir else "file"
+        group = Adw.PreferencesGroup(
+            title=self.name,
+            description=(f"Older versions of this {kind} from the automatic restore points. "
+                         + ("Open one to see the folder as it was and copy out what you need."
+                            if self.is_dir else "Open a version to check it before restoring.")))
+        page.add(group)
+        for num, dt, old, st in found:
+            mod = datetime.datetime.fromtimestamp(st.st_mtime)
+            if self.is_dir:
+                try:
+                    n = len(os.listdir(old))
+                except OSError:
+                    n = 0
+                extra = f" · {n} item" + ("" if n == 1 else "s")
+            else:
+                extra = f" · {human_size(st.st_size)}"
+            sub = f"Changed {when(mod)}{extra}"
+            row = Adw.ActionRow(title=when(dt), subtitle=sub)
+            row.add_prefix(Gtk.Image(icon_name="folder-symbolic" if self.is_dir else "document-open-recent-symbolic"))
+            for label, cb, cls in (("Open", self.on_open, []), ("Copy to…", self.on_copy, []),
+                                   ("Restore", self.on_restore, ["suggested-action"])):
+                b = Gtk.Button(label=label, valign=Gtk.Align.CENTER, css_classes=cls)
+                b.connect("clicked", cb, old, dt)
+                row.add_suffix(b)
+            group.add(row)
+        info = Adw.PreferencesGroup(
+            description="Restore points are made every hour and kept for up to 4 weeks. "
+                        "Games, Steam and temporary files are not included.")
+        page.add(info)
+        self.toasts.set_child(page)
+
+    # ---------- actions ----------
+    def on_open(self, _b, old, _dt):
+        Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(old).get_uri(), None)
+
+    def on_restore(self, _b, old, dt):
+        kind = "folder" if self.is_dir else "file"
+        dialog = Adw.AlertDialog(
+            heading=f"Restore the version from {when(dt)}?",
+            body=(f"The current {kind} “{self.name}” moves to the Trash, so you can still get it back. "
+                  f"The version from {when(dt)} takes its place."))
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("restore", "Restore")
+        dialog.set_response_appearance("restore", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("restore")
+        dialog.connect("response", self.do_restore, old, dt)
+        dialog.present(self)
+
+    def do_restore(self, _d, response, old, dt):
+        if response != "restore":
+            return
+        if os.path.lexists(self.path):
+            try:
+                Gio.File.new_for_path(self.path).trash(None)
+            except GLib.Error as e:
+                self.toast(f"Could not move the current version to the Trash: {e.message}")
+                return
+        if self.copy(old, self.path):
+            self.toast(f"Restored the version from {when(dt)}")
+            self.build()
+
+    def on_copy(self, _b, old, dt):
+        chooser = Gtk.FileDialog(title="Copy the old version to…",
+                                 initial_folder=Gio.File.new_for_path(os.path.dirname(self.path)))
+        chooser.select_folder(self, None, self.copy_chosen, old, dt)
+
+    def copy_chosen(self, chooser, result, old, dt):
+        try:
+            folder = chooser.select_folder_finish(result)
+        except GLib.Error:
+            return  # cancelled
+        stem, ext = os.path.splitext(self.name) if not self.is_dir else (self.name, "")
+        dest = os.path.join(folder.get_path(), self.name)
+        if os.path.lexists(dest):
+            dest = os.path.join(folder.get_path(), f"{stem} ({dt.strftime('%Y-%m-%d %H.%M')}){ext}")
+        if self.copy(old, dest):
+            self.toast(f"Copied to {dest}")
+
+    def copy(self, src, dest):
+        # Same btrfs filesystem: reflink copies are instant and take no extra space until changed.
+        r = subprocess.run(["cp", "-a", "--reflink=auto", "--no-preserve=context", src, dest],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            self.toast("Could not copy: " + (r.stderr.strip().splitlines() or ["unknown error"])[-1])
+            return False
+        subprocess.run(["restorecon", "-R", dest], capture_output=True)
+        return True
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text, timeout=5))
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE | Gio.ApplicationFlags.NON_UNIQUE)
+        self.connect("startup", rok_titlebar)
+
+    def do_command_line(self, cmd):
+        args = [a for a in cmd.get_arguments()[1:] if not a.startswith("-")]
+        if not args:
+            print("usage: rok-versions FILE-OR-FOLDER", file=sys.stderr)
+            return 2
+        Window(self, args[0]).present()
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(App().run(sys.argv))

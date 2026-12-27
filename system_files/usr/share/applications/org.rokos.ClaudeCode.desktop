@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Claude Code
+GenericName=AI coding assistant
+Comment=Claude Code in the terminal (installs on first start, for this user only)
+Exec=konsole --profile ROK -e rok-claude-code
+Icon=utilities-terminal
+Terminal=false
+Categories=Development;
+Keywords=claude;ai;code;anthropic;

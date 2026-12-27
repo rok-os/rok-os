@@ -1,0 +1,8 @@
+[Unit]
+Description=Tell the user when an update is ready (ROK OS)
+
+[Path]
+PathChanged=/run/ostree/staged-deployment
+
+[Install]
+WantedBy=default.target

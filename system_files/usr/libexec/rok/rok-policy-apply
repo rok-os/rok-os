@@ -1,0 +1,281 @@
+#!/usr/bin/python3 -I
+# rok-policy-apply — make this PC match the "ROK OS" Group Policy settings (root, after rok-gpupdate).
+# Input: /var/lib/rok/gpo/policies/*.json (one per GPO, written by rok_gp_ext). Lists are merged
+# from all GPOs; for single values the GPO whose file sorts last wins (documented limit).
+# Settings (key under Software\Policies\ROK OS → effect):
+#   Programs\Flatpak   (list)  app IDs installed for everyone from Flathub; removed when unlisted
+#   Programs\Windows   (list)  \\server\share\setup.msi|.exe: copied with the computer account,
+#                              installed for each user at sign-in (rok-gpo-programs, user service)
+#   Remote\SSH         (1/0)   remote command line for Domain Admins (sshd + firewall)
+#   Remote\RemoteDesktop (1/0) RDP to the user's own desktop (KRdp, user's password; port 3389)
+#   Security\Antivirus (text)  off | ondemand | realtime
+#   Security\BlockUSBStorage (1/0) USB disks and sticks are not mounted
+# State of what policy turned on: /var/lib/rok/gpo/state.json (so it is undone when unset).
+import glob
+import json
+import os
+import re
+import subprocess
+
+GPO_DIR = "/var/lib/rok/gpo"
+STATE = os.path.join(GPO_DIR, "state.json")
+PROGRAMS = os.path.join(GPO_DIR, "programs")
+HELPER = "/usr/libexec/rok/rok-security-helper"
+
+
+def log(msg):
+    print("rok-policy-apply: " + msg, flush=True)
+
+
+def run(*cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def merged():
+    lists, values = {}, {}
+    for path in sorted(glob.glob(os.path.join(GPO_DIR, "policies", "*.json"))):
+        try:
+            settings = json.load(open(path)).get("settings", {})
+        except (OSError, ValueError):
+            continue
+        for sub, vals in settings.items():
+            if sub.startswith("Programs"):
+                lists.setdefault(sub, [])
+                for v in vals.values():
+                    if isinstance(v, str) and v.strip() and v.strip() not in lists[sub]:
+                        lists[sub].append(v.strip())
+            else:
+                for name, v in vals.items():
+                    values[f"{sub}\\{name}"] = v
+    return lists, values
+
+
+def load_state():
+    try:
+        return json.load(open(STATE))
+    except (OSError, ValueError):
+        return {}
+
+
+def flatpaks(wanted, state):
+    before = set(state.get("flatpaks", []))
+    ok = [a for a in wanted if re.fullmatch(r"[A-Za-z0-9_.-]+", a)]
+    if ok and run("flatpak", "remote-list", "--system").stdout.find("flathub") < 0:
+        run("flatpak", "remote-add", "--system", "--if-not-exists", "flathub",
+            "https://dl.flathub.org/repo/flathub.flatpakrepo")
+    for app in ok:
+        if run("flatpak", "info", "--system", app).returncode != 0:
+            r = run("flatpak", "install", "--system", "-y", "--noninteractive", "flathub", app)
+            log(f"install {app}: {'ok' if r.returncode == 0 else r.stderr.strip()[-200:]}")
+    for app in before - set(ok):
+        r = run("flatpak", "uninstall", "--system", "-y", "--noninteractive", app)
+        log(f"remove {app} (no longer in policy): {'ok' if r.returncode == 0 else 'failed'}")
+    state["flatpaks"] = ok
+
+
+def windows_programs(wanted, state):
+    """Copy each \\\\server\\share\\path file into PROGRAMS with the computer's Kerberos ticket."""
+    os.makedirs(PROGRAMS, mode=0o755, exist_ok=True)
+    keep = []
+    for unc in wanted:
+        m = re.fullmatch(r"\\\\([^\\]+)\\([^\\]+)\\(.+\.(?:msi|exe))", unc, re.I)
+        if not m:
+            log(f"skip {unc!r}: use \\\\server\\share\\folder\\setup.msi")
+            continue
+        server, share, path = m.groups()
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", path.replace("\\", "_"))
+        dest = os.path.join(PROGRAMS, name)
+        keep.append(name)
+        if os.path.exists(dest):
+            continue
+        r = run("smbclient", f"//{server}/{share}", "--use-kerberos=required",
+                "--use-krb5-ccache=" + os.environ.get("KRB5CCNAME", "FILE:/run/rok-gpupdate.ccache"),
+                "-c", f'get "{path}" "{dest}.part"')
+        if r.returncode == 0 and os.path.exists(dest + ".part"):
+            os.chmod(dest + ".part", 0o644)
+            os.replace(dest + ".part", dest)
+            log(f"copied {unc}")
+        else:
+            log(f"could not copy {unc}: {(r.stdout + r.stderr).strip()[-200:]}")
+    for f in os.listdir(PROGRAMS):
+        if f not in keep and not f.endswith(".part"):
+            os.unlink(os.path.join(PROGRAMS, f))
+    with open(os.path.join(PROGRAMS, ".list.tmp"), "w") as f:
+        f.write("\n".join(keep) + ("\n" if keep else ""))
+    os.replace(os.path.join(PROGRAMS, ".list.tmp"), os.path.join(PROGRAMS, "list"))
+    os.chmod(os.path.join(PROGRAMS, "list"), 0o644)
+
+
+SSHD_DROPIN = "/etc/ssh/sshd_config.d/50-rok-gpo.conf"
+
+
+def ssh(value, state):
+    on = str(value) == "1"
+    if on and not state.get("ssh"):
+        # Remember how SSH was before the policy, to put it back exactly when the policy goes.
+        state["ssh_before"] = {
+            "enabled": run("systemctl", "is-enabled", "sshd.service").stdout.strip() == "enabled",
+            "firewall": run("firewall-cmd", "--permanent", "--zone=rok", "--query-service=ssh").returncode == 0,
+        }
+    if on:
+        with open(SSHD_DROPIN, "w") as f:
+            f.write("# ROK OS Group Policy: remote command line for Domain Admins (Kerberos or password)\n"
+                    "AllowGroups \"domain admins\" wheel\nGSSAPIAuthentication yes\nPermitRootLogin no\n")
+        run("firewall-cmd", "--permanent", "--zone=rok", "--add-service=ssh")
+        run("firewall-cmd", "--reload")
+        run("systemctl", "enable", "--now", "sshd.service")
+        run("systemctl", "reload", "sshd.service")
+        if not state.get("ssh"):
+            log("SSH on for Domain Admins")
+        state["ssh"] = True
+    elif state.get("ssh"):
+        if os.path.exists(SSHD_DROPIN):
+            os.unlink(SSHD_DROPIN)
+        before = state.get("ssh_before", {})
+        if before.get("enabled"):
+            run("systemctl", "reload-or-restart", "sshd.service")
+        else:
+            run("systemctl", "disable", "--now", "sshd.service")
+        if not before.get("firewall"):
+            run("firewall-cmd", "--permanent", "--zone=rok", "--remove-service=ssh")
+            run("firewall-cmd", "--reload")
+        log("SSH back as it was before the policy")
+        state["ssh"] = False
+        state.pop("ssh_before", None)
+
+
+RDP_FLAG = os.path.join(GPO_DIR, "remote-desktop")
+
+
+def remote_desktop(value, state):
+    """KRdp (KDE's RDP server, in the image) for the signed-in user, with their own password (PAM).
+    The flag file is watched by rok-gpo-rdp (user service), which starts or stops KRdp per user."""
+    on = str(value) == "1"
+    if on and not state.get("rdp"):
+        state["rdp_firewall_before"] = run("firewall-cmd", "--permanent", "--zone=rok",
+                                           "--query-port=3389/tcp").returncode == 0
+    if on:
+        if not os.path.exists(RDP_FLAG):
+            open(RDP_FLAG, "w").close()
+            os.chmod(RDP_FLAG, 0o644)
+        run("firewall-cmd", "--permanent", "--zone=rok", "--add-port=3389/tcp")
+        run("firewall-cmd", "--reload")
+        if not state.get("rdp"):
+            log("Remote Desktop on")
+        state["rdp"] = True
+    elif state.get("rdp"):
+        if os.path.exists(RDP_FLAG):
+            os.unlink(RDP_FLAG)
+        if not state.get("rdp_firewall_before"):
+            run("firewall-cmd", "--permanent", "--zone=rok", "--remove-port=3389/tcp")
+            run("firewall-cmd", "--reload")
+        log("Remote Desktop off (policy removed)")
+        state["rdp"] = False
+        state.pop("rdp_firewall_before", None)
+
+
+def antivirus(value, state):
+    mode = str(value or "").strip().lower()
+    if mode not in ("off", "ondemand", "realtime"):
+        return
+    current = open("/etc/rok/antivirus").read().strip() if os.path.exists("/etc/rok/antivirus") else "off"
+    if current != mode:
+        r = run(HELPER, "antivirus", mode)
+        log(f"virus protection {mode}: {'ok' if r.returncode == 0 else r.stderr.strip()}")
+
+
+USB_CONF = "/etc/modprobe.d/rok-gpo-usb-storage.conf"
+
+
+def usb_storage(value, state):
+    if str(value) == "1":
+        if not os.path.exists(USB_CONF):
+            with open(USB_CONF, "w") as f:
+                f.write("# ROK OS Group Policy: USB storage blocked\ninstall usb_storage /bin/false\ninstall uas /bin/false\n")
+            run("modprobe", "-r", "uas", "usb_storage")
+            log("USB storage blocked")
+        state["usb_blocked"] = True
+    elif state.get("usb_blocked"):
+        if os.path.exists(USB_CONF):
+            os.unlink(USB_CONF)
+        log("USB storage allowed again")
+        state["usb_blocked"] = False
+
+
+NET = os.path.join(GPO_DIR, "network.json")
+RADIUS_CA = os.path.join(GPO_DIR, "radius-ca.pem")
+
+
+def smb_get(unc, dest):
+    m = re.fullmatch(r"\\\\([^\\]+)\\([^\\]+)\\(.+)", unc or "")
+    if not m:
+        return False
+    server, share, path = m.groups()
+    r = run("smbclient", f"//{server}/{share}", "--use-kerberos=required",
+            "--use-krb5-ccache=" + os.environ.get("KRB5CCNAME", "FILE:/run/rok-gpupdate.ccache"),
+            "-c", f'get "{path}" "{dest}"')
+    return r.returncode == 0 and os.path.exists(dest)
+
+
+def network(values, state):
+    """Company Wi-Fi / wired 802.1X (PEAP-MSCHAPv2 with the domain account, server checked by CA + name).
+    The per-user connections are made at sign-in by rok-gpo-network (user service)."""
+    ssid = str(values.get("Network\\WifiSSID") or "").strip()
+    wired = str(values.get("Network\\Wired8021X")) == "1"
+    server = str(values.get("Network\\RadiusServerName") or "").strip()
+    ca_unc = str(values.get("Network\\RadiusCACert") or "").strip()
+    want = {}
+    if (ssid or wired) and server and ca_unc:
+        tmp = RADIUS_CA + ".part"
+        if smb_get(ca_unc, tmp):
+            # .cer from Windows is usually DER: store PEM.
+            pem = run("openssl", "x509", "-in", tmp, "-out", RADIUS_CA)
+            if pem.returncode != 0:
+                run("openssl", "x509", "-inform", "DER", "-in", tmp, "-out", RADIUS_CA)
+            os.unlink(tmp)
+        if os.path.exists(RADIUS_CA):
+            os.chmod(RADIUS_CA, 0o644)
+            want = {"ssid": ssid, "wired": wired, "server": server, "ca": RADIUS_CA}
+        else:
+            log(f"company network not set up: could not read the CA certificate {ca_unc}")
+    elif ssid or wired:
+        log("company network not set up: set 'RADIUS server for company networks' (server name + CA)")
+    old = {}
+    try:
+        old = json.load(open(NET))
+    except (OSError, ValueError):
+        pass
+    if want != old:
+        if want:
+            with open(NET + ".tmp", "w") as f:
+                json.dump(want, f)
+            os.chmod(NET + ".tmp", 0o644)
+            os.replace(NET + ".tmp", NET)
+            log(f"company network: {'Wi-Fi ' + ssid if ssid else ''}{' + ' if ssid and wired else ''}{'wired 802.1X' if wired else ''}")
+        else:
+            for p in (NET, RADIUS_CA):
+                if os.path.exists(p):
+                    os.unlink(p)
+            log("company network removed (policy removed)")
+
+
+def main():
+    os.makedirs(GPO_DIR, mode=0o755, exist_ok=True)
+    lists, values = merged()
+    state = load_state()
+    flatpaks(lists.get("Programs\\Flatpak", []), state)
+    windows_programs(lists.get("Programs\\Windows", []), state)
+    ssh(values.get("Remote\\SSH"), state)
+    remote_desktop(values.get("Remote\\RemoteDesktop"), state)
+    antivirus(values.get("Security\\Antivirus"), state)
+    usb_storage(values.get("Security\\BlockUSBStorage"), state)
+    network(values, state)
+    with open(STATE + ".tmp", "w") as f:
+        json.dump(state, f, indent=1)
+    os.replace(STATE + ".tmp", STATE)
+    with open(os.path.join(GPO_DIR, "effective.json"), "w") as f:
+        json.dump({"lists": lists, "values": values}, f, indent=1)
+
+
+if __name__ == "__main__":
+    main()

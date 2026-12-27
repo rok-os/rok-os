@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- ROK OS icon for the GOG window (rok-gog): drawn by ROK OS, not GOG's logo. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#968ae0"/>
+      <stop offset="1" stop-color="#423a6a"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#b5abfc"/>
+      <stop offset="1" stop-color="#3fc1e0"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <rect x="8.5" y="8.5" width="111" height="111" rx="25.5" fill="none" stroke="#ffffff" stroke-opacity="0.18"/>
+  <text x="64" y="76" text-anchor="middle" font-family="Inter, sans-serif" font-weight="800" font-size="38" letter-spacing="1" fill="#ffffff">GOG</text>
+  <rect x="34" y="88" width="60" height="5" rx="2.5" fill="url(#glow)"/>
+</svg>

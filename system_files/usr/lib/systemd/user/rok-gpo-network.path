@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch the company network settings (ROK OS)
+
+[Path]
+PathChanged=/var/lib/rok/gpo/network.json
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,14 @@
+# Steam games whose anti-cheat refuses Linux (the game maker's choice; ROK OS never bypasses
+# anti-cheat). rok-steam-games-watch shows a short notice when one of them is started, so the user
+# knows why it does not start or cannot go online. Source: areweanticheatyet.com, checked 2026-12-18;
+# re-check before each release and remove games that start allowing Linux.
+#
+# Columns (tab-separated): Steam app id <TAB> name <TAB> blocked: game (does not start) | online
+359550	Tom Clancy's Rainbow Six Siege	game
+578080	PUBG: BATTLEGROUNDS	game
+1085660	Destiny 2	game
+1172470	Apex Legends	game
+1938090	Call of Duty	game
+252490	Rust	game
+1517290	Battlefield 2042	game
+271590	Grand Theft Auto V (GTA Online)	online

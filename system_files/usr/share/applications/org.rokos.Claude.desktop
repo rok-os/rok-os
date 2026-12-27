@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Open Claude
+Comment=Windows key + C: open Claude (the app, or Claude Code in the terminal)
+Exec=rok-claude-open
+Icon=user-available-symbolic
+NoDisplay=true
+X-KDE-Shortcuts=Meta+C

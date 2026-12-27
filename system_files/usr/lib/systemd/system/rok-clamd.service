@@ -1,0 +1,21 @@
+[Unit]
+Description=Virus scanner (ClamAV clamd)
+Documentation=man:clamd(8) file:///usr/libexec/rok/rok-av-scan
+Requires=rok-clamd.socket
+After=rok-clamd.socket
+# freshclam may store the main list as .cvd or .cld.
+ConditionPathExists=|/var/lib/clamav/main.cvd
+ConditionPathExists=|/var/lib/clamav/main.cld
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/clamd --foreground -c /etc/clamd.d/scan.conf
+ExecReload=/bin/kill -USR2 $MAINPID
+Restart=on-failure
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=420
+
+[Install]
+WantedBy=multi-user.target

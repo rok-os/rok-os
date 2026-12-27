@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Add a VPN
+Comment=Add a VPN from an .ovpn (OpenVPN) or WireGuard .conf file
+Exec=rok-vpn-import %f
+Icon=network-vpn
+Terminal=false
+NoDisplay=true
+Categories=Network;
+MimeType=application/x-openvpn-profile;

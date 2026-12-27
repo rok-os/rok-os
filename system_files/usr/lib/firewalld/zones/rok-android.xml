@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android apps (Waydroid bridge). Android may ask this PC only for its address (DHCP) and
+     names (DNS); everything else it reaches goes out to the network, like a phone on the Wi-Fi.
+     Android apps cannot reach services running on this PC. -->
+<zone target="%%REJECT%%">
+  <short>ROK Android</short>
+  <description>Android apps: internet access, no access to this PC's services.</description>
+  <interface name="waydroid0"/>
+  <service name="dhcp"/>
+  <service name="dns"/>
+</zone>

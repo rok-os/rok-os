@@ -1,0 +1,32 @@
+7zip.7zip	26.06	exe	/S	https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe
+Notepad++.Notepad++	8.9.9.1	nullsoft	/S	https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9.1/npp.8.9.9.1.Installer.x64.exe
+VideoLAN.VLC	3.0.24	nullsoft	/S	https://download.videolan.org/pub/videolan/vlc/3.0.24/win64/vlc-3.0.24-win64.exe
+RARLab.WinRAR	7.30.0	exe	-s1	https://www.rarlab.com/rar/winrar-x64-730.exe
+IrfanSkiljan.IrfanView	4.76	exe	/silent	https://download.fileforum.com/download/967963863-1/iview476_x64_setup.exe
+Audacity.Audacity	4.0.2.263060742	wix	/qn /norestart	https://github.com/audacity/audacity/releases/download/Audacity-4.0.2/audacity-win-4.0.2-x86_64.msi
+PuTTY.PuTTY	0.85.0.0	wix	/qn /norestart	https://the.earth.li/~sgtatham/putty/0.85/w64/putty-64bit-0.85-installer.msi
+WinSCP.WinSCP	6.7.2	inno	/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-	https://sourceforge.net/projects/winscp/files/WinSCP/6.7.2/WinSCP-6.7.2-Setup.exe/download
+TimKosse.FileZilla.Client	?	?	?	HTTP Error 404: Not Found
+Inkscape.Inkscape	1.4.4	wix	/qn /norestart	https://media.inkscape.org/dl/resources/file/inkscape-1.4.4_2026-05-05_dcaf3e7-x64.signed_xMx7DJV.msi
+Foxit.FoxitReader	2026.2.2.39862	exe	/quiet	https://cdn01.foxitsoftware.com/product/reader/desktop/win/2026.2.2/FoxitPDFReader202622_L10N_Setup_x64.exe
+Adobe.Acrobat.Reader.64-bit	26.003.22210	exe	-sfx_nu /sAll /rs /msi	https://ardownload3.adobe.com/pub/adobe/acrobat/win/AcrobatDC/2600322210/AcroRdrDCx642600322210_MUI.exe
+SumatraPDF.SumatraPDF	3.6.1	exe	-s	https://www.sumatrapdfreader.org/dl/rel/3.6.1/SumatraPDF-3.6.1-64-install.exe
+DominikReichl.KeePass	2.62.0	inno	/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-	https://sourceforge.net/projects/keepass/files/KeePass%202.x/2.62/KeePass-2.62-Setup.exe/download
+voidtools.Everything	1.4.1.1032	wix	/qn /norestart	https://www.voidtools.com/Everything-1.4.1.1032.x64.msi
+CPUID.CPU-Z	3.02.1	inno	/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-	https://download.cpuid.com/cpu-z/cpu-z_3.02.1-en.exe
+TeamViewer.TeamViewer	15.84.8	nullsoft	/S	https://download.teamviewer.com/download/version_15x/TeamViewer_Setup_x64_15.84.8.exe
+AnyDesk.AnyDesk	9.8.5	exe	--install "C:\Program Files (x86)\AnyDesk" --silent	https://download.anydesk.com/AnyDesk.exe
+Zoom.Zoom	7.2.51704	msi	/qn /norestart	https://zoom.us/client/7.2.5.51704/ZoomInstallerFull.msi?archType=x64
+Telegram.TelegramDesktop	7.5.3	inno	/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-	https://td.telegram.org/win-x64/td-setup-win-x64-7.5.3.exe
+EclipseAdoptium.Temurin.21.JRE	21.0.13.102	wix	/qn /norestart	https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1+2/OpenJDK21U-jre_x64_windows_hotspot_21.0.13.1_2.msi
+Mozilla.Firefox	162.0	nullsoft	/S /PreventRebootRequired=true	https://download-installer.cdn.mozilla.net/pub/firefox/releases/162.0/win64/en-US/Firefox%20Setup%20162.0.exe
+Google.Chrome	159.0.8154.59	wix	/qn /norestart	https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi
+TheDocumentFoundation.LibreOffice	26.8.3.1	msi	/qn /norestart	https://download.documentfoundation.org/libreoffice/stable/26.8.3/win/x86_64/LibreOffice_26.8.3_Win_x86-64.msi
+dotPDN.PaintDotNet	5.2.1	zip	/auto	https://github.com/paintdotnet/release/releases/download/v5.2.1/paint.net.5.2.1.install.x64.zip
+Git.Git	2.56.1.2	inno	/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART	https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/Git-2.56.1.2-64-bit.exe
+Python.Python.3.13	3.13.17	burn	/quiet /norestart	https://www.python.org/ftp/python/3.13.17/python-3.13.17-amd64.exe
+Ghisler.TotalCommander	11.58.1	exe	/AHN*	https://totalcommander.ch/115801/tcmd115801x64.exe
+Discord.Discord	1.0.9274	exe		https://stable.dl2.discordapp.net/distro/app/stable/win/x64/1.0.9274/DiscordSetup.exe
+Microsoft.VCRedist.2015+.x64	14.52.37029.0	burn	/quiet /norestart	https://download.visualstudio.microsoft.com/download/pr/78d061c5-9ef3-42ab-98ed-3309d1095dc4/9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9/VC_redist.x64.exe
+Greenshot.Greenshot	1.3.328	inno	/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-	https://github.com/greenshot/greenshot/releases/download/v1.3.328/Greenshot-INSTALLER-1.3.328-RELEASE.exe
+ShareX.ShareX	22.5.0	inno	/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-	https://github.com/ShareX/ShareX/releases/download/v22.5.0/ShareX-22.5.0-setup-x64.exe

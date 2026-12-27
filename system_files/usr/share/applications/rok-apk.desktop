@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Install Android App
+Comment=Install an Android app (.apk)
+Exec=rok-apk %f
+Icon=waydroid
+NoDisplay=true
+Terminal=false
+MimeType=application/vnd.android.package-archive;

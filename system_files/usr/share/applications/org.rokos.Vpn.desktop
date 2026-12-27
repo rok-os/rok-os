@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=VPN connections
+Comment=Add and manage VPNs: FortiGate (Fortinet SSL VPN), OpenVPN, WireGuard, L2TP/IPsec
+Exec=systemsettings kcm_networkmanagement
+Icon=network-vpn
+Terminal=false
+NoDisplay=true
+Categories=Network;Settings;
+Keywords=vpn;fortinet;forticlient;fortigate;openvpn;wireguard;unifi;teleport;

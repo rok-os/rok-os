@@ -1,0 +1,6 @@
+[Unit]
+Description=Notify about threats found by "Always on" virus protection
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-av-scan --onaccess

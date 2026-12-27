@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Updates
+GenericName=Update ROK OS
+Comment=See updates, check for new ones, restart to finish, or pause them
+Exec=rok-security --updates
+Icon=system-software-update
+Categories=Settings;System;
+Keywords=update;upgrade;windows update;kernel;restart;pause;version;
+StartupNotify=true

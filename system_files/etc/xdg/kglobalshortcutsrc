@@ -1,0 +1,5 @@
+# ROK OS defaults for global shortcuts (users' own changes in ~/.config/kglobalshortcutsrc win).
+# Ctrl+Alt+Del opens the ROK security screen (org.rokos.SecurityScreen.desktop), as on Windows,
+# instead of Plasma's Leave dialog, which stays on its other shortcut.
+[ksmserver]
+Log Out=none,Ctrl+Alt+Del,Show Logout Screen

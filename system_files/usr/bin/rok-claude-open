@@ -1,0 +1,8 @@
+#!/usr/bin/bash
+# rok-claude-open — Windows key + C (and the Copilot key): open Claude. The Claude app (installed from
+# Welcome into the Ubuntu app box) if present, otherwise Claude Code in the terminal.
+entry=$(ls "${XDG_DATA_HOME:-${HOME}/.local/share}"/applications/rok-ubuntu-*[Cc]laude*.desktop 2>/dev/null | head -1)
+if [[ -n "${entry}" ]]; then
+    exec gtk-launch "$(basename "${entry}" .desktop)"
+fi
+exec konsole --profile ROK -e rok-claude-code

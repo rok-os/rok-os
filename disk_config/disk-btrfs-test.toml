@@ -1,0 +1,17 @@
+# TEST ONLY: disk laid out like an Anaconda install of Fedora Atomic / Bazzite
+# (btrfs, subvolumes root → /, var → /var, home → /var/home), needed to test snapshots.
+[[customizations.disk.partitions]]
+type = "btrfs"
+minsize = "60 GiB"
+
+[[customizations.disk.partitions.subvolumes]]
+name = "root"
+mountpoint = "/"
+
+[[customizations.disk.partitions.subvolumes]]
+name = "var"
+mountpoint = "/var"
+
+[[customizations.disk.partitions.subvolumes]]
+name = "home"
+mountpoint = "/var/home"

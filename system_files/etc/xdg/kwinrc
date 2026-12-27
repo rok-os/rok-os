@@ -1,0 +1,22 @@
+# ROK OS: overrides Fedora's kde-settings kwinrc (/usr/share/kde-settings/kde-profile/default/xdg/kwinrc),
+# which starts the on-screen keyboard (plasma-keyboard, ~260 MB RAM) in every session, even on PCs
+# without a touchscreen. Users turn it on in System Settings > Keyboard > Virtual Keyboard.
+[Wayland]
+InputMethod[$e]=
+VirtualKeyboardEnabled=false
+
+# ROK Glass window borders (artwork/theme.py): app icon on the left; minimise, maximise, close on the
+# right as wide buttons. rok-welcome switches ROK-Dark / ROK-Light with the colour scheme.
+[org.kde.kdecoration2]
+library=org.kde.kwin.aurorae
+theme=__aurorae__svg__ROK-Dark
+ButtonsOnLeft=M
+ButtonsOnRight=IAX
+
+[Plugins]
+blurEnabled=true
+contrastEnabled=true
+
+[Effect-blur]
+BlurStrength=10
+NoiseStrength=2

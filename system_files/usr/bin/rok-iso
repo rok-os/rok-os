@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# rok-iso — double-click a disc image (.iso/.img) to open it like a DVD, as on Windows:
+# it is mounted read-only, its folder opens, and if it has an installer (autorun.inf or
+# setup.exe) you are asked whether to run it. Eject it from the Places panel in Dolphin.
+# udisks lets the active local user do this without a password.
+set -uo pipefail
+TITLE="Disc Image"
+
+fail() { kdialog --title "${TITLE}" --error "$*" 2>/dev/null || echo "rok-iso: $*" >&2; exit 1; }
+
+file=$(realpath -- "${1:-}" 2>/dev/null) || fail "File not found: ${1:-}"
+[[ -f "${file}" ]] || fail "File not found: ${1:-}"
+
+# Already open? Reuse its mount.
+loop=$(losetup -j "${file}" -O NAME -n 2>/dev/null | head -n1)
+if [[ -z "${loop}" ]]; then
+    out=$(udisksctl loop-setup -r -f "${file}" --no-user-interaction 2>&1) \
+        || fail "$(basename "${file}") could not be opened.\n\n${out}"
+    loop=$(grep -o '/dev/loop[0-9]*' <<<"${out}" | head -n1)
+fi
+[[ -n "${loop}" ]] || fail "$(basename "${file}") could not be opened."
+
+mnt=""
+for _ in $(seq 1 20); do   # udisks may auto-mount it; otherwise mount it ourselves
+    mnt=$(findmnt -no TARGET "${loop}" 2>/dev/null | head -n1)
+    [[ -z "${mnt}" ]] && mnt=$(findmnt -no TARGET "${loop}p1" 2>/dev/null | head -n1)
+    [[ -n "${mnt}" ]] && break
+    sleep 0.25
+done
+if [[ -z "${mnt}" ]]; then
+    out=$(udisksctl mount -b "${loop}" --no-user-interaction 2>&1) \
+        || out=$(udisksctl mount -b "${loop}p1" --no-user-interaction 2>&1) \
+        || fail "$(basename "${file}") is not a disc image this PC can read.\n\n${out}"
+    mnt=$(sed -n 's/^Mounted .* at \(.*\)$/\1/p' <<<"${out}" | sed 's/\.$//')
+fi
+[[ -d "${mnt}" ]] || fail "$(basename "${file}") could not be opened."
+
+# Installer on the disc? autorun.inf "open=" first, then setup.exe / install.exe.
+setup=""
+inf=$(find "${mnt}" -maxdepth 1 -iname autorun.inf -print -quit 2>/dev/null)
+if [[ -n "${inf}" ]]; then
+    # shellcheck disable=SC1003  # tr '\\' is a literal backslash (Windows path separator)
+    target=$(tr -d '\r' < "${inf}" | grep -i -m1 '^open=' | cut -d= -f2- | cut -d' ' -f1 | tr '\\' '/')
+    [[ -n "${target}" ]] && setup=$(find "${mnt}" -maxdepth 3 -ipath "${mnt}/${target}" -print -quit 2>/dev/null)
+fi
+[[ -z "${setup}" ]] && setup=$(find "${mnt}" -maxdepth 1 \( -iname setup.exe -o -iname install.exe \) -print -quit 2>/dev/null)
+
+# Ask first (a window opened before the question would cover it), like Windows AutoPlay.
+if [[ -n "${setup}" ]] && kdialog --title "${TITLE}" --yes-label "Run installer" --no-label "Open folder" \
+        --yesno "$(basename "${file}") has an installer: $(basename "${setup}").\n\nRun it now?" 2>/dev/null; then
+    exec rok-run "${setup}"
+fi
+exec dolphin --new-window "${mnt}" >/dev/null 2>&1

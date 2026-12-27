@@ -1,0 +1,26 @@
+{
+  "_comment": "Text colours meet WCAG AA (4.5:1) on their backgrounds; selection = background behind selected (white) text. ROK OS palette - the single source for colour schemes, wallpapers, splash and apps. Accent ramp = ROK IT brand (same as Rokit Suite).",
+  "accent": {
+    "100": "#f5f4ff", "200": "#e7e5fe", "300": "#d2cefd", "400": "#b5abfc",
+    "500": "#968ae0", "600": "#796cbf", "700": "#5d5294", "800": "#423a6a", "900": "#2b2741"
+  },
+  "neutral": {
+    "50": "#fafbff", "100": "#f3f5fe", "200": "#e4e7f5", "300": "#cfd3e5", "400": "#b2b6ca",
+    "500": "#9397ab", "600": "#75798c", "700": "#595d6c", "800": "#3f424d", "900": "#292b31"
+  },
+  "dark": {
+    "window": "#1c1b24", "view": "#16151d", "alternate": "#1f1e28", "button": "#2a2935", "header": "#22212b",
+    "tooltip": "#2a2935", "complementary": "#121118",
+    "text": "#ecebf5", "textInactive": "#a19eb5", "accent": "#968ae0", "selection": "#7369bf", "accentText": "#ffffff",
+    "link": "#b5abfc", "visited": "#d2a8f5", "negative": "#f0606f", "neutralText": "#f2b24c", "positive": "#43c58f",
+    "boot": "#121118"
+  },
+  "light": {
+    "window": "#e6e4ef", "view": "#ffffff", "alternate": "#efedf6", "button": "#f7f6fb", "header": "#d9d6e7",
+    "tooltip": "#fbfbfe", "complementary": "#1c1b24",
+    "text": "#1d1b29", "textInactive": "#5e5b74", "accent": "#776abb", "selection": "#776abb", "accentText": "#ffffff",
+    "link": "#5d5294", "visited": "#8a4fb8", "negative": "#d23a4c", "neutralText": "#a96500", "positive": "#1d8558"
+  },
+  "glow": { "cyan": "#57d3f0", "_comment": "ROK Glass light line: accent 500 (violet) fading into cyan" },
+  "font": { "ui": "Inter", "uiSize": 10, "mono": "Fira Code", "monoSize": 10 }
+}

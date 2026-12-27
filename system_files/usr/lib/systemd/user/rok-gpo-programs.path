@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch the company's assigned programs (ROK OS)
+
+[Path]
+PathChanged=/var/lib/rok/gpo/programs/list
+
+[Install]
+WantedBy=default.target

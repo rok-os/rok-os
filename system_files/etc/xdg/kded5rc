@@ -1,0 +1,43 @@
+# File name: KDE Frameworks 6 still reads kded5rc (strings in kded6 and kcm_kded, 2026-12-16); a
+# kded6rc is ignored, which left round 3's modules running until this was found.
+# ROK OS (2026-12-16, owner: "optimise to the bone, best possible security"): KDE background modules
+# we do not need, off for every user (each can be turned on again in System Settings > Background Services).
+# donation nag; reminder and Flatpak hook for the Plasma Browser Integration extension (not shipped)
+[Module-donationmessage]
+autoload=false
+
+[Module-browserintegrationreminder]
+autoload=false
+
+[Module-browserintegrationflatpakintegrator]
+autoload=false
+
+# Security: WPAD proxy auto-detection lets anyone on the network offer a "proxy" (WPAD hijacking).
+# Proxies are still set by hand in Settings > Network > Proxy.
+[Module-wpad_detector]
+autoload=false
+
+# Global menu (we ship none), Baloo search (indexing is off), online accounts (no KAccounts apps),
+# Plasma Vaults (needs cryfs/gocryptfs, not installed), automatic Global Theme switching (unused:
+# Appearance switches dark/light).
+[Module-appmenu]
+autoload=false
+
+[Module-baloosearchmodule]
+autoload=false
+
+[Module-kded_accounts]
+autoload=false
+
+[Module-plasmavault]
+autoload=false
+
+[Module-lookandfeelautoswitcher]
+autoload=false
+
+# Printer notifications (Round 4, 2026-12-16): the module subscribes to CUPS at every login, which keeps
+# cupsd and two notifier processes running (~30 MB) on PCs without a printer. Printing, adding
+# printers (Settings > Printers) and print dialogs work without it; only "printer added / job done"
+# pop-ups are gone.
+[Module-printmanager]
+autoload=false

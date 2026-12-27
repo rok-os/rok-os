@@ -1,0 +1,11 @@
+# Test-VM disk only (Proxmox): a throwaway user so we can log in, take screenshots and run rok-selftest.
+# Never use this file for images handed to users.
+[[customizations.user]]
+name = "tester"
+password = "tester"
+key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDB4Hb2Y8ZEK1/w7UHBiTYKYmJQKW7+vV+X5Dh1Wnfp1 rok-os-build"
+groups = ["wheel"]
+
+[[customizations.filesystem]]
+mountpoint = "/"
+minsize = "40 GiB"
