@@ -2,7 +2,9 @@
 Description=Accept only ROK OS updates signed with the ROK OS key
 Documentation=file:///usr/libexec/rok/rok-signed-updates
 ConditionPathExists=/etc/pki/containers/rok-os.pub
-After=local-fs.target
+# Needs the network for the signature; without it, it tries again at the next start.
+Wants=network-online.target
+After=network-online.target
 Before=uupd.service
 
 [Service]

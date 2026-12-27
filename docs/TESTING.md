@@ -320,5 +320,5 @@ Needs `/dev/kvm` (real PC with SVM/VT-x on, or the Hyper-V VM from `hyperv-iso-v
 
 1. `cosign verify --key cosign.pub ghcr.io/rok-os/rok-os:testing` (and `-nvidia`): "The signatures were verified"; works without a GitHub login (packages public). **2026-12-27: passes.**
 2. Fresh install from an ISO made after 2026-12-27: `rpm-ostree status` shows `ostree-image-signed:docker://ghcr.io/rok-os/rok-os:testing`; `rok-selftest` → OK "Signed updates".
-3. PC installed earlier (unverified): `sudo bootc switch ghcr.io/rok-os/rok-os:testing`, restart → `rok-signed-updates.service` switches it in place; after the next start `rpm-ostree status` shows `ostree-image-signed:`.
+3. PC installed earlier (unverified): `sudo bootc switch ghcr.io/rok-os/rok-os:testing`, restart → `rok-signed-updates.service` stages the same image with the signature check (only the signature is downloaded); after the next start `rpm-ostree status` shows `ostree-image-signed:`. **VM 2026-12-27: update from GitHub (6.5 GB first time) boots; manual `bootc switch --enforce-container-sigpolicy` verifies the signature and stages it. The first service version used `--mutate-in-place` and failed (read-only /sysroot); fixed.**
 4. Negative: on an installed PC, `podman pull ghcr.io/rok-os/<an image pushed without a signature>` fails with "A signature was required"; the same for `bootc switch` to it.

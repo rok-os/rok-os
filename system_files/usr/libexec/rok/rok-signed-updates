@@ -1,7 +1,9 @@
 #!/usr/bin/bash
 # Makes sure this PC accepts only ROK OS updates signed with the ROK OS key.
 # PCs installed before the key existed follow the image without a signature check
-# (ostree-unverified-registry); this switches them to the signed check, in place (no download).
+# (ostree-unverified-registry); this switches them to the signed check. The layers are already on the
+# disk, so only the signature is downloaded; the switch takes effect at the next start.
+# (--mutate-in-place works only while installing: on a running PC /sysroot is read-only.)
 set -euo pipefail
 
 json=$(bootc status --booted --format json)
@@ -22,4 +24,4 @@ if [[ "$sig" == "containerPolicy" ]]; then
     exit 0
 fi
 echo "Updates for $image were not signature-checked ($sig): switching to the ROK OS key."
-bootc switch --mutate-in-place --enforce-container-sigpolicy --transport registry "$image"
+bootc switch --enforce-container-sigpolicy --transport registry "$image"
