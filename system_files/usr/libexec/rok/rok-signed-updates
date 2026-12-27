@@ -1,0 +1,25 @@
+#!/usr/bin/bash
+# Makes sure this PC accepts only ROK OS updates signed with the ROK OS key.
+# PCs installed before the key existed follow the image without a signature check
+# (ostree-unverified-registry); this switches them to the signed check, in place (no download).
+set -euo pipefail
+
+json=$(bootc status --booted --format json)
+read -r image sig < <(printf '%s' "$json" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+img = ((s.get("spec") or {}).get("image")) or {}
+sig = img.get("signature")
+print(img.get("image", ""), "containerPolicy" if sig == "containerPolicy" else (sig or "none"))
+')
+
+case "$image" in
+    ghcr.io/rok-os/*) ;;
+    *) echo "Updates come from '${image:-nothing}': not a ROK OS image, nothing to do."; exit 0 ;;
+esac
+if [[ "$sig" == "containerPolicy" ]]; then
+    echo "Updates for $image are already checked against the ROK OS key."
+    exit 0
+fi
+echo "Updates for $image were not signature-checked ($sig): switching to the ROK OS key."
+bootc switch --mutate-in-place --enforce-container-sigpolicy --transport registry "$image"

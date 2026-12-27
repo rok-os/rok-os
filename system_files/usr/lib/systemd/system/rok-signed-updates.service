@@ -1,0 +1,13 @@
+[Unit]
+Description=Accept only ROK OS updates signed with the ROK OS key
+Documentation=file:///usr/libexec/rok/rok-signed-updates
+ConditionPathExists=/etc/pki/containers/rok-os.pub
+After=local-fs.target
+Before=uupd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rok/rok-signed-updates
+
+[Install]
+WantedBy=multi-user.target

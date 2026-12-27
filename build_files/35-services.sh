@@ -109,3 +109,6 @@ systemctl --global enable rok-boxes-update.timer
 # ... and the restart itself at night when nobody uses the PC (Updates > "Restart at night"; on by default,
 # owner 2026-12-15: "automated, as in Windows").
 systemctl enable rok-update-restart.timer
+# Signed updates only (PCs installed before the ROK OS key are switched once, in place).
+chmod 0755 /usr/libexec/rok/rok-signed-updates
+systemctl enable rok-signed-updates.service

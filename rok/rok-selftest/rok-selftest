@@ -32,6 +32,17 @@ try:
     print(d["container-image-reference"].split(":",1)[-1].split("://",1)[-1], d.get("version") or "", d.get("checksum","")[:12])
 except Exception: print("")' 2>/dev/null)
     if [[ -n "${img}" ]]; then ok "Image" "${img}"; else warn "Image" "image status unavailable"; fi
+    # Update signature check: the origin says whether updates must carry the ROK OS signature.
+    ref=$(rpm-ostree status --booted --json 2>/dev/null | python3 -c 'import json,sys
+try:
+    d=[x for x in json.load(sys.stdin)["deployments"] if x.get("booted")][0]
+    print(d.get("container-image-reference",""))
+except Exception: print("")' 2>/dev/null)
+    case "${ref}" in
+        ostree-image-signed:*) ok "Signed updates" "only updates signed with the ROK OS key are accepted" ;;
+        ostree-unverified-*)   warn "Signed updates" "off (switched on at the next start)" ;;
+        *)                     info "Signed updates" "${ref:-unknown}" ;;
+    esac
 fi
 info "Kernel" "$(uname -r)"
 info "Uptime" "$(uptime -p 2>/dev/null || true)"

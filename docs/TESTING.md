@@ -315,3 +315,10 @@ Needs `/dev/kvm` (real PC with SVM/VT-x on, or the Hyper-V VM from `hyperv-iso-v
 - Play from the icon → game starts (Proton), Performance profile while it runs. **PASS (VM: jk2sp.exe on GE-Proton11-19 in the sandbox, balanced → performance → balanced); picture/FPS on the real PC TODO.**
 - Cyberpunk 2077 on the real PC: install (~70 GB), play, compare FPS with Windows. **TODO (Alex).**
 - Uninstall from the ⋮ menu → folder, Start and desktop icons gone. **TODO.**
+
+## 3r. Signed updates (2026-12-27)
+
+1. `cosign verify --key cosign.pub ghcr.io/rok-os/rok-os:testing` (and `-nvidia`): "The signatures were verified"; works without a GitHub login (packages public). **2026-12-27: passes.**
+2. Fresh install from an ISO made after 2026-12-27: `rpm-ostree status` shows `ostree-image-signed:docker://ghcr.io/rok-os/rok-os:testing`; `rok-selftest` → OK "Signed updates".
+3. PC installed earlier (unverified): `sudo bootc switch ghcr.io/rok-os/rok-os:testing`, restart → `rok-signed-updates.service` switches it in place; after the next start `rpm-ostree status` shows `ostree-image-signed:`.
+4. Negative: `sudo bootc switch --enforce-container-sigpolicy ghcr.io/ublue-os/bazzite:stable --apply` must fail? No (ublue key is trusted too); instead `skopeo copy` of an unsigned image under ghcr.io/rok-os must be refused by `podman pull` with "A signature was required".
