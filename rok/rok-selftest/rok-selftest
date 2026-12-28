@@ -83,6 +83,11 @@ if have firewall-cmd; then
         warn "Firewall" "${fw:-not running}"
     fi
 fi
+rdp_fw=$(firewall-cmd --zone=rok --list-rich-rules 2>/dev/null | grep -c 'port="3389"')
+rdp_srv=$(systemctl --user is-active app-org.kde.krdpserver.service 2>/dev/null)
+if [[ "${rdp_srv}" == active ]]; then warn "Remote Desktop" "on (local network only: ${rdp_fw} firewall rules)"
+elif (( rdp_fw > 0 )); then warn "Remote Desktop" "server off, but the firewall is still open for it"
+else ok "Remote Desktop" "off"; fi
 if systemctl is-enabled sshd >/dev/null 2>&1; then warn "SSH server" "enabled"; else ok "SSH server" "off"; fi
 if [[ -e /sys/class/tpm/tpm0 ]]; then info "TPM" "present"; else info "TPM" "not found"; fi
 

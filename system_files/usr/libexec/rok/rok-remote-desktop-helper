@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# rok-remote-desktop-helper — root part of Start > "Remote Desktop settings" (rok-remote-desktop),
+# through pkexec (polkit action org.rokos.remote-desktop). It only opens or closes the firewall:
+#   on      open 3389/tcp in zone "rok" for private (local network) addresses only
+#   off     close it again (no password needed: it only makes the PC safer, see rules.d)
+#   status  firewall=on|off
+# Rich rules, not a plain port: the company policy (rok-policy-apply) uses a plain port, so the two
+# never undo each other. New connections are limited to 20 a minute per rule, against password guessing
+# (the system has no account lockout; KRdp asks PAM, which also waits 2 s after a wrong password).
+set -euo pipefail
+export LC_ALL=C
+ZONE=rok
+V4=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16)
+V6=(fc00::/7 fe80::/10)
+
+rules() {
+    local a
+    for a in "${V4[@]}"; do
+        echo "rule family=\"ipv4\" source address=\"${a}\" port port=\"3389\" protocol=\"tcp\" accept limit value=\"20/m\""
+    done
+    for a in "${V6[@]}"; do
+        echo "rule family=\"ipv6\" source address=\"${a}\" port port=\"3389\" protocol=\"tcp\" accept limit value=\"20/m\""
+    done
+}
+
+# Runtime and permanent separately: no "firewall-cmd --reload", which would reset other programs' rules.
+each_rule() { # add | remove
+    local r
+    while IFS= read -r r; do
+        firewall-cmd --quiet --permanent --zone="${ZONE}" "--$1-rich-rule=${r}" || return 1
+        firewall-cmd --quiet --zone="${ZONE}" "--$1-rich-rule=${r}" || return 1
+    done < <(rules)
+}
+
+case "${1:-}" in
+on)
+    # An account without a password must never be reachable from the network.
+    user=$(id -un "${PKEXEC_UID:-0}")
+    if [[ "$(passwd -S "${user}" 2>/dev/null | awk '{print $2}')" == NP ]]; then
+        echo "Your account has no password. Set one first (System Settings > Users), then turn this on." >&2
+        exit 3
+    fi
+    systemctl is-active -q firewalld.service || { echo "The firewall is not running, so Remote Desktop stays off." >&2; exit 4; }
+    each_rule add || { each_rule remove || true; echo "The firewall could not be changed." >&2; exit 5; }
+    echo ok ;;
+off)
+    each_rule remove
+    echo ok ;;
+status)
+    st=on
+    while IFS= read -r r; do
+        firewall-cmd --quiet --zone="${ZONE}" --query-rich-rule="${r}" || st=off
+    done < <(rules)
+    echo "firewall=${st}" ;;
+*)  echo "usage: $0 on|off|status" >&2; exit 2 ;;
+esac

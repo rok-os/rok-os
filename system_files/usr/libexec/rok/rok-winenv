@@ -128,7 +128,7 @@ run_container() {
     [[ -n "${key}" ]] && extra+=(-e "KEY=${key}")
     podman run -d --name "${CT}" \
         --device /dev/kvm --device /dev/net/tun --cap-add NET_ADMIN \
-        -p 127.0.0.1:3389:3389/tcp -p 127.0.0.1:3389:3389/udp -p 127.0.0.1:8006:8006 \
+        -p "127.0.0.1:${RDP_PORT}:3389/tcp" -p "127.0.0.1:${RDP_PORT}:3389/udp" -p 127.0.0.1:8006:8006 \
         -e VERSION="${edition}" -e RAM_SIZE="${ram}" -e CPU_CORES="${cpus}" -e DISK_SIZE="${disk}" \
         -e USERNAME=rok -e PASSWORD="${pw}" -e LANGUAGE=English -e REGION=en-US -e KEYBOARD=en-US \
         -e DISPLAY=web -e AUDIO=N -e SHORTCUT=Y \
@@ -138,10 +138,17 @@ run_container() {
         --stop-timeout 120 "${extra[@]}" "${IMAGE}" >/dev/null
 }
 
+# 3389 on this PC belongs to Remote Desktop (KRdp). Containers made before 2026-12-28 still use 3389.
+RDP_PORT=33389
+rdp_port() {
+    local p; p=$(podman port "${CT}" 3389/tcp 2>/dev/null | head -1)
+    p=${p##*:}; echo "${p:-${RDP_PORT}}"
+}
+
 wait_ready() {   # up to 4 minutes for Windows to answer on RDP
-    local i
+    local i port; port=$(rdp_port)
     for i in $(seq 1 120); do
-        [[ "$(state)" == running ]] && (exec 3<>/dev/tcp/127.0.0.1/3389) 2>/dev/null && return 0
+        [[ "$(state)" == running ]] && (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null && return 0
         sleep 2
     done
     return 1
@@ -149,7 +156,7 @@ wait_ready() {   # up to 4 minutes for Windows to answer on RDP
 
 rdp() {   # rdp <freerdp args...>; credentials via the environment, never on the command line
     local pw; pw=$(cfg PASSWORD)
-    ROK_RDP_ARGS="/v:127.0.0.1:3389 /u:rok /p:${pw} /cert:tofu" \
+    ROK_RDP_ARGS="/v:127.0.0.1:$(rdp_port) /u:rok /p:${pw} /cert:tofu" \
         xfreerdp /args-from:env:ROK_RDP_ARGS +clipboard /sound:sys:pulse /dynamic-resolution \
         /wm-class:rok-winenv -wallpaper "$@" >>"${DIR}/rdp.log" 2>&1
 }

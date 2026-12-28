@@ -1,0 +1,216 @@
+#!/usr/bin/python3 -I
+# rok-remote-desktop — "Remote Desktop settings", like Windows' Settings > System > Remote Desktop: let
+# another PC on the local network see and control this one. Off by default.
+# Server: KDE's KRdp, for the signed-in user only, with this PC's password. All work is done by
+# /usr/libexec/rok/rok-remote-desktop-user (server) and rok-remote-desktop-helper (firewall, root).
+# Connecting from this PC to another one is a different program: KRDC, "Remote Desktop Connection".
+import os
+import subprocess
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gdk, Gtk  # noqa: E402
+
+APP_ID = "org.rokos.RemoteDesktop"
+USERPART = "/usr/libexec/rok/rok-remote-desktop-user"
+KRDC = "org.kde.krdc.desktop"
+
+CSS_DARK = """
+:root { --accent-bg-color: #7369bf; --accent-color: #968ae0; --window-bg-color: #1c1b24;
+        --view-bg-color: #16151d; --headerbar-bg-color: #22212b; --card-bg-color: #22212b;
+        --dialog-bg-color: #22212b; --window-fg-color: #ecebf5; --view-fg-color: #ecebf5; }
+"""
+CSS_LIGHT = """
+:root { --accent-bg-color: #776abb; --accent-color: #776abb; --window-bg-color: #e6e4ef;
+        --view-bg-color: #ffffff; --headerbar-bg-color: #d9d6e7; --card-bg-color: #ffffff;
+        --dialog-bg-color: #ffffff; --window-fg-color: #1d1b29; --view-fg-color: #1d1b29; }
+"""
+
+TITLEBAR_CSS = "/usr/share/rok/gtk/titlebar.css"
+
+
+def rok_titlebar(*_):
+    """Square ROK caption buttons, shared by all ROK apps (/usr/share/rok/gtk/titlebar.css)."""
+    display = Gdk.Display.get_default()
+    if display is None or not os.path.exists(TITLEBAR_CSS):
+        return
+    css = Gtk.CssProvider()
+    css.load_from_path(TITLEBAR_CSS)
+    Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
+
+
+def current_scheme():
+    try:
+        out = subprocess.run(["kreadconfig6", "--file", "kdeglobals", "--group", "General",
+                              "--key", "ColorScheme"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    return "light" if "Light" in out else "dark"
+
+
+def user_part(cmd):
+    """(returncode, stdout, stderr) of the worker script."""
+    try:
+        r = subprocess.run([USERPART, cmd], capture_output=True, text=True, timeout=300)
+        return r.returncode, r.stdout, r.stderr.strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "", str(e)
+
+
+def status():
+    # Screenshots in tests: ROK_REMOTE_DESKTOP_STATUS="enabled=yes;running=yes;..." (display only).
+    fake = os.environ.get("ROK_REMOTE_DESKTOP_STATUS")
+    out = fake.replace(";", "\n") if fake else user_part("status")[1]
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Remote Desktop settings", default_width=700, default_height=680)
+        css = Gtk.CssProvider()
+        light = current_scheme() == "light"
+        css.load_from_string(CSS_LIGHT if light else CSS_DARK)
+        Gtk.StyleContext.add_provider_for_display(self.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.FORCE_LIGHT if light else Adw.ColorScheme.FORCE_DARK)
+        self.toasts = Adw.ToastOverlay()
+        view = Adw.ToolbarView(content=self.toasts)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_content(view)
+        self.last = None
+        self.busy = False
+        self.refresh()
+        GLib.timeout_add_seconds(5, self.poll)
+
+    # ---------- state ----------
+    def run_bg(self, work, done):
+        def worker():
+            r = work()
+            GLib.idle_add(lambda: done(r) and False)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh(self):
+        self.run_bg(status, self.show)
+
+    def poll(self):
+        """Somebody connected or left, or the network changed: show it while the window is open."""
+        if not self.busy and self.is_active():
+            self.refresh()
+        return True
+
+    def show(self, st):
+        if self.busy or st == self.last:
+            return
+        self.last = st
+        page = Adw.PreferencesPage()
+        if not st:
+            self.toasts.set_child(Adw.StatusPage(
+                icon_name="dialog-error-symbolic", title="Could not check this PC",
+                description="Close this window and try again."))
+            return
+        policy = st.get("policy") == "yes"
+        on = st.get("running") == "yes" and (policy or st.get("firewall") == "on")
+
+        g = Adw.PreferencesGroup()
+        self.switch = Adw.SwitchRow(
+            title="Remote Desktop",
+            subtitle="Turned on by your company. It cannot be changed here." if policy else
+                     "Let another PC on your network see and control this PC",
+            active=on, sensitive=not policy)
+        self.switch.add_prefix(Gtk.Image(icon_name="preferences-system-network-remote", pixel_size=32))
+        self.switch.connect("notify::active", self.on_switch)
+        g.add(self.switch)
+        page.add(g)
+
+        for ip in st.get("peers", "").split() if on else []:
+            c = Adw.PreferencesGroup()
+            row = Adw.ActionRow(title="Someone is connected now", subtitle=f"From {ip}")
+            row.add_prefix(Gtk.Image(icon_name="dialog-warning-symbolic"))
+            if not policy:
+                b = Gtk.Button(label="Disconnect and turn off", valign=Gtk.Align.CENTER, css_classes=["destructive-action"])
+                b.connect("clicked", lambda *_: self.change(False))
+                row.add_suffix(b)
+            c.add(row)
+            page.add(c)
+
+        if on:
+            g = Adw.PreferencesGroup(
+                title="How to connect",
+                description="On the other PC (Windows: Start › Remote Desktop Connection; ROK OS: the same name in "
+                            "Start), type one of the addresses below, then this user name and the password you use "
+                            "on this PC. The other PC warns once about the certificate; that is expected.")
+            addresses = st.get("addresses", "").split()
+            for a in addresses:
+                g.add(self.copy_row("PC address", a))
+            if not addresses:
+                g.add(Adw.ActionRow(title="PC address", subtitle="This PC is not connected to a network"))
+            g.add(self.copy_row("User name", st.get("user", "")))
+            page.add(g)
+
+        g = Adw.PreferencesGroup(title="Good to know")
+        for title, text in (
+                ("Who can connect", "Only your account, with its password. PCs on your local network can reach this "
+                                    "PC; PCs on the internet cannot. Leave it off on public Wi-Fi."),
+                ("What they see", "Your open desktop, exactly what is on this screen. You get a message when somebody "
+                                  "connects."),
+                ("What it needs", "The PC must be on, not asleep, and you must be signed in. The screen may be locked."),
+                ("What it costs", "Nothing while it is off. On and waiting, it uses a little memory.")):
+            row = Adw.ActionRow(title=title, subtitle=text)
+            g.add(row)
+        page.add(g)
+
+        g = Adw.PreferencesGroup(title="Connect from this PC to another one")
+        row = Adw.ActionRow(title="Remote Desktop Connection", subtitle="Open a Windows PC, a server or another ROK OS PC",
+                            activatable=True)
+        row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+        row.connect("activated", lambda *_: subprocess.Popen(["gtk-launch", KRDC]))
+        g.add(row)
+        page.add(g)
+        self.toasts.set_child(page)
+
+    def copy_row(self, title, value):
+        row = Adw.ActionRow(title=title, subtitle=value, subtitle_selectable=True, css_classes=["property"])
+        b = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="Copy", valign=Gtk.Align.CENTER, css_classes=["flat"])
+        b.connect("clicked", lambda *_: (self.get_clipboard().set(value), self.toast(f"Copied: {value}")))
+        row.add_suffix(b)
+        return row
+
+    # ---------- actions ----------
+    def on_switch(self, row, _p):
+        self.change(row.get_active())
+
+    def change(self, on):
+        if self.busy:
+            return
+        self.busy = True
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, valign=Gtk.Align.CENTER)
+        box.append(Adw.Spinner(width_request=48, height_request=48))
+        box.append(Gtk.Label(label="Turning Remote Desktop " + ("on…" if on else "off…"), css_classes=["title-4"]))
+        self.toasts.set_child(box)
+
+        def done(r):
+            self.busy = False
+            self.last = None
+            self.toast(("Remote Desktop is on" if on else "Remote Desktop is off") if r[0] == 0
+                       else r[2] or "That did not work. Try again.")
+            self.refresh()
+        self.run_bg(lambda: user_part("on" if on else "off"), done)
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=6))
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.connect("startup", rok_titlebar)
+
+    def do_activate(self):
+        (self.get_active_window() or Window(self)).present()
+
+
+if __name__ == "__main__":
+    raise SystemExit(App().run())

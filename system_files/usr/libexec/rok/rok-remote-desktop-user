@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# rok-remote-desktop-user — per-user part of Remote Desktop: KDE's RDP server (KRdp) for the signed-in
+# user. Only that user can connect, with the password of this PC (PAM); they see the open session.
+#   prepare  certificate and settings only (also used by the company policy, rok-gpo-rdp)
+#   on       firewall (asks for an administrator), then the server, now and at every sign-in
+#   off      firewall closed, server stopped and no longer started at sign-in
+#   status   key=value lines
+#   peers    addresses connected right now, one per line
+set -uo pipefail
+UNIT=app-org.kde.krdpserver.service
+HELPER=/usr/libexec/rok/rok-remote-desktop-helper
+FLAG=/var/lib/rok/gpo/remote-desktop          # company policy turned it on
+CERTS="${XDG_DATA_HOME:-${HOME}/.local/share}/rok/remote-desktop"
+cfg() { kwriteconfig6 --file krdpserverrc --group General --key "$1" "$2"; }
+
+prepare() {
+    local cur
+    mkdir -p "${CERTS}"
+    # KRdp needs a TLS certificate; KDE's settings page makes one, the server alone does not.
+    if [[ ! -s "${CERTS}/krdp.crt" || ! -s "${CERTS}/krdp.key" ]]; then
+        (umask 077; openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=$(hostname -s)" \
+            -keyout "${CERTS}/krdp.key" -out "${CERTS}/krdp.crt" >/dev/null 2>&1) || return 1
+    fi
+    cur=$(kreadconfig6 --file krdpserverrc --group General --key Certificate)
+    if [[ -z "${cur}" || ! -s "${cur}" ]]; then
+        cfg Certificate "${CERTS}/krdp.crt"
+        cfg CertificateKey "${CERTS}/krdp.key"
+    fi
+    cfg SystemUserEnabled true    # sign in with this account's own password
+    # Same permission KDE's own settings page gives: no "share your screen?" question on the PC when
+    # somebody connects (nobody may be there to answer it).
+    busctl --user --quiet call org.freedesktop.impl.portal.PermissionStore \
+        /org/freedesktop/impl/portal/PermissionStore org.freedesktop.impl.portal.PermissionStore \
+        SetPermission sbssas kde-authorized true remote-desktop org.kde.krdpserver 1 yes >/dev/null 2>&1 || true
+}
+
+peers() { # "[::ffff:192.168.1.5]:50000" -> 192.168.1.5
+    ss -Htn state established '( sport = :3389 )' 2>/dev/null | awk '{print $4}' |
+        sed -E 's/:[0-9]+$//; s/^\[//; s/\]$//; s/^::ffff://; s/%.*$//' | grep -v '^127\.' | sort -u
+}
+
+addresses() { # this PC's addresses on real networks (not containers or virtual machines)
+    ip -o -4 addr show scope global up 2>/dev/null |
+        awk '$2 !~ /^(podman|virbr|waydroid|docker|veth|br-)/ {sub("/.*", "", $4); print $4}' | paste -sd' '
+}
+
+case "${1:-}" in
+prepare) prepare ;;
+on)
+    prepare || { echo "The security certificate could not be made." >&2; exit 1; }
+    err=$(pkexec "${HELPER}" on 2>&1 >/dev/null); rc=$?
+    if (( rc != 0 )); then
+        case "${rc}" in 126|127) err="An administrator password is needed to turn this on." ;; esac
+        [[ -e "${FLAG}" ]] || cfg SystemUserEnabled false
+        echo "${err}" >&2; exit "${rc}"
+    fi
+    systemctl --user enable -q "${UNIT}"
+    systemctl --user restart "${UNIT}"
+    # Type=exec says "started" before the server listens; look for the open port.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        sleep 0.5
+        if systemctl --user is-active -q "${UNIT}" && ss -Hltnp 'sport = :3389' 2>/dev/null | grep -q krdpserver; then
+            echo ok; exit 0
+        fi
+    done
+    "$0" off >/dev/null 2>&1
+    echo "The Remote Desktop server did not start, so it was turned off again. If the Windows Environment is open, close it and try again." >&2
+    exit 6 ;;
+off)
+    # The server goes last: the "connected" message (rok-remote-desktop-watch) stops together with it.
+    systemctl --user disable -q "${UNIT}"
+    if [[ -e "${FLAG}" ]]; then echo "Your company turned Remote Desktop on for this PC." >&2; exit 7; fi
+    cfg SystemUserEnabled false
+    pkexec "${HELPER}" off >/dev/null; rc=$?
+    systemctl --user stop "${UNIT}"
+    exit "${rc}" ;;
+status)
+    systemctl --user is-enabled -q "${UNIT}" 2>/dev/null && echo enabled=yes || echo enabled=no
+    systemctl --user is-active -q "${UNIT}" && echo running=yes || echo running=no
+    [[ -e "${FLAG}" ]] && echo policy=yes || echo policy=no
+    pkexec "${HELPER}" status 2>/dev/null || echo firewall=unknown
+    echo "computer=$(hostname -s)"
+    echo "user=$(id -un)"
+    echo "addresses=$(addresses)"
+    echo "peers=$(peers | paste -sd' ')" ;;
+peers) peers ;;
+*) echo "usage: $0 prepare|on|off|status|peers" >&2; exit 2 ;;
+esac

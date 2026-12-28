@@ -327,3 +327,11 @@ Needs `/dev/kvm` (real PC with SVM/VT-x on, or the Hyper-V VM from `hyperv-iso-v
 2. Fresh install from an ISO made after 2026-12-27: `rpm-ostree status` shows `ostree-image-signed:docker://ghcr.io/rok-os/rok-os:testing`; `rok-selftest` → OK "Signed updates". **VM 2026-12-28, stick `ROK-OS.iso` (sha256 c55cef70…): passes.**
 3. PC installed earlier (unverified): `sudo bootc switch ghcr.io/rok-os/rok-os:testing`, restart → `rok-signed-updates.service` stages the same image with the signature check (only the signature is downloaded); after the next start `rpm-ostree status` shows `ostree-image-signed:`. **VM 2026-12-27: update from GitHub (6.5 GB first time) boots; manual `bootc switch --enforce-container-sigpolicy` verifies the signature and stages it. The first service version used `--mutate-in-place` and failed (read-only /sysroot); fixed. Then a normal `bootc upgrade` to the next build: 5 of 128 layers (1.6 GB) downloaded, `ostree-image-signed`, boots; `rok-selftest` OK "Signed updates", no failed services.**
 4. Negative: on an installed PC, `podman pull ghcr.io/rok-os/<an image pushed without a signature>` fails with "A signature was required"; the same for `bootc switch` to it.
+
+## 3s. Remote Desktop settings (2026-12-28)
+
+1. Start › Remote Desktop settings: switch off; `firewall-cmd --zone=rok --list-rich-rules` has no 3389; `rok-selftest` → OK "Remote Desktop off".
+2. Turn on → administrator password → address and user name shown; `ss -tln` has :3389; six rich rules, runtime and `--permanent`. Cancel the password → stays off.
+3. From another PC on the network (`mstsc`, or `sdl-freerdp /v:<pc> /u:<user>`): the desktop shows with no question on the PC; after about 5 s the PC shows "Someone is connected to this PC". Wrong password or another user name → refused.
+4. "Disconnect and turn off" → session ends, port closed, rules gone, no password asked. Restart with it on → on again after sign-in.
+5. Windows Environment and Remote Desktop on at the same time: both work.

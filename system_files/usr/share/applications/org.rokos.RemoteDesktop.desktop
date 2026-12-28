@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Remote Desktop settings
+GenericName=Let another PC connect to this one
+Comment=Let another PC on your network see and control this PC (like Settings > System > Remote Desktop on Windows)
+Exec=rok-remote-desktop
+Icon=preferences-system-network-remote
+Categories=Settings;System;
+Keywords=remote desktop;rdp;mstsc;remote;connect;help;support;allow;3389;
+StartupNotify=true

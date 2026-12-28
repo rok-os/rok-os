@@ -9,28 +9,21 @@ FLAG=/var/lib/rok/gpo/remote-desktop
 UNIT=app-org.kde.krdpserver.service
 STATE="${XDG_STATE_HOME:-${HOME}/.local/state}/rok"
 MARK="${STATE}/gpo-remote-desktop"
-CERTS="${XDG_DATA_HOME:-${HOME}/.local/share}/rok/remote-desktop"
 cfg() { kwriteconfig6 --file krdpserverrc --group General --key "$1" "$2"; }
 
 if [[ -e "${FLAG}" ]]; then
-    mkdir -p "${STATE}" "${CERTS}"
-    # KRdp needs a TLS certificate; the settings page makes one, the server alone does not.
-    if [[ ! -s "${CERTS}/krdp.crt" || ! -s "${CERTS}/krdp.key" ]]; then
-        (umask 077; openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=$(hostname -s)" \
-            -keyout "${CERTS}/krdp.key" -out "${CERTS}/krdp.crt" >/dev/null 2>&1) || exit 1
-    fi
-    cur=$(kreadconfig6 --file krdpserverrc --group General --key Certificate)
-    if [[ -z "${cur}" || ! -s "${cur}" ]]; then
-        cfg Certificate "${CERTS}/krdp.crt"
-        cfg CertificateKey "${CERTS}/krdp.key"
-    fi
-    cfg SystemUserEnabled true    # sign in with this account's own password
+    mkdir -p "${STATE}"
+    # Certificate, settings and screen permission: same as the "Remote Desktop settings" window.
+    /usr/libexec/rok/rok-remote-desktop-user prepare || exit 1
     touch "${MARK}"
     # Already running: leave it (this also runs at every policy refresh; a restart would drop a session).
     systemctl --user is-active -q "${UNIT}" || systemctl --user start "${UNIT}"
 elif [[ -e "${MARK}" ]]; then
-    systemctl --user stop "${UNIT}"
-    cfg SystemUserEnabled false
+    # Turned on by the user as well ("Remote Desktop settings" enables the unit): leave it running.
+    if ! systemctl --user is-enabled -q "${UNIT}" 2>/dev/null; then
+        systemctl --user stop "${UNIT}"
+        cfg SystemUserEnabled false
+    fi
     rm -f "${MARK}"
 fi
 exit 0

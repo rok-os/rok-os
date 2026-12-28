@@ -100,6 +100,9 @@ chmod 0755 /usr/bin/rok-appearance /usr/libexec/rok/rok-look-apply /usr/bin/rok-
 # Ctrl+Alt+Del security screen (Lock, Switch user, Sign out, Change a password, Task Manager).
 chmod 0755 /usr/bin/rok-security-screen /usr/bin/rok-formats /usr/bin/rok-install /usr/bin/rok-claude-code /usr/bin/rok-claude-open /usr/bin/rok-apps
 chmod 0755 /usr/libexec/rok/rok-subid /usr/libexec/rok/rok-game-boost /usr/libexec/rok/rok-boxes-update
+# Remote Desktop settings (KRdp, off by default): window, per-user worker, firewall helper, "connected" message.
+chmod 0755 /usr/bin/rok-remote-desktop /usr/libexec/rok/rok-remote-desktop-user /usr/libexec/rok/rok-remote-desktop-helper /usr/libexec/rok/rok-remote-desktop-watch
+systemctl --global enable rok-remote-desktop-watch.service   # runs only while the RDP server runs
 systemctl enable rok-snapshots-setup.service snapper-timeline.timer snapper-cleanup.timer
 systemctl --global enable rok-home-subvols.service
 # "Restart to finish updating" message (like Windows), once per staged update.

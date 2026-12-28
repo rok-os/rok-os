@@ -1,0 +1,12 @@
+[Unit]
+Description=Message when somebody connects with Remote Desktop (ROK OS)
+After=app-org.kde.krdpserver.service
+PartOf=app-org.kde.krdpserver.service
+
+[Service]
+ExecStart=/usr/libexec/rok/rok-remote-desktop-watch
+Restart=on-failure
+Slice=background.slice
+
+[Install]
+WantedBy=app-org.kde.krdpserver.service

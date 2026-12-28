@@ -1,0 +1,11 @@
+// ROK OS "Remote Desktop settings": reading the state and turning it OFF need no password (off only
+// closes a port). Turning it on always asks for an administrator.
+polkit.addRule(function (action, subject) {
+    var cmd = action.lookup("command_line");
+    if (action.id == "org.rokos.remote-desktop" &&
+        (cmd == "/usr/libexec/rok/rok-remote-desktop-helper status" ||
+         cmd == "/usr/libexec/rok/rok-remote-desktop-helper off") &&
+        subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});
