@@ -25,6 +25,16 @@ dnf5 -y install dracut-live livesys-scripts
 DRACUT_NO_XATTR=1 dracut -v --force --zstd --reproducible --no-hostonly \
     --add "dmsquash-live dmsquash-live-autooverlay" \
     "/usr/lib/modules/${kernel}/initramfs.img" "${kernel}"
+# Ventoy copies its boot hooks into /lib/dracut/hooks, but dracut 107+ keeps them in
+# /var/lib/dracut/hooks, so a Ventoy USB stick dropped into emergency mode ("/dev/ventoy does
+# not exist"). An extra cpio segment adds the old path as a link to the new one.
+dnf5 -y install cpio
+vt=$(mktemp -d)
+mkdir -p "${vt}/usr/lib/dracut"
+ln -s ../../../var/lib/dracut/hooks "${vt}/usr/lib/dracut/hooks"
+(cd "${vt}" && printf '%s\n' usr/lib/dracut/hooks | cpio --quiet -o -H newc --owner 0:0) \
+    >> "/usr/lib/modules/${kernel}/initramfs.img"
+rm -rf "${vt}"
 sed -i 's/^livesys_session=.*/livesys_session=kde/' /etc/sysconfig/livesys
 systemctl enable livesys.service livesys-late.service
 
