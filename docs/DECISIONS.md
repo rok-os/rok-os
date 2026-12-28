@@ -735,5 +735,16 @@ Checked 2026-12-16 (RDAP for .com/.org, whois.rotld.ro for .ro). Free: **rokos.r
 
 - Owner report (photo, laptop and desktop): the ISO on a Ventoy stick stops in dracut emergency mode: `cp: can't create '/lib/dracut/hooks/pre-udev/99-ventoy-inotifyd-start.sh'`, `/dev/ventoy does not exist`. Same failure is reported for Fedora 45 live ISOs on Ventoy.
 - Cause: dracut 107+ (Fedora 45 ships dracut-111) keeps hooks in `/var/lib/dracut/hooks`; Ventoy still copies its hooks to `/lib/dracut/hooks`, so they never run and the ISO is not found.
-- Fix (`iso/src/build.sh`): an extra cpio segment appended to the live initramfs adds `/usr/lib/dracut/hooks -> ../../../var/lib/dracut/hooks`. Only the live ISO changes; installed systems are untouched.
+- Fix (`iso/src/initrd-ventoy-link.py`, called from `iso/src/build.sh`): the live initramfs gets `/usr/lib/dracut/hooks -> ../../../var/lib/dracut/hooks` **inside its zstd stream**. Only the live ISO changes; installed systems are untouched.
+- First try (same day) appended a separate cpio after the zstd stream. It booted in the VM with Ventoy 1.1.19, but on the owner's stick Ventoy unpacks the initramfs itself, failed on the extra part (`zstd: /initrd001: not in zstd format`) and never saw the link.
 - The VM test missed it because it booted the ISO as a CD. The test now also boots the ISO from a Ventoy disk (`docs/TESTING.md`).
+
+## 2026-12-28 — Simpler installer, time zone from the city, Remote Desktop in Start (owner test on a laptop)
+
+- Owner: the date-and-time page was "buggy" (automatic time zone did not find him; searching "Romania" finds nothing because the list is by city), "Deployment starting: localhost/rok-os:testing" means nothing to a user, Remote Desktop Connection was missing from the program list, and the installer never asks for Wi-Fi.
+- Installer (`iso/src/build.sh`): `anaconda-screen-date-time` hidden (`hidden_webui_pages`), kickstart `timezone Etc/UTC --utc`. Geolocation stays off in the installer (it would send the IP address before the user agreed). "Storage configuration" stays visible because it holds "Encrypt my data" (security first).
+- Installer texts: the payload progress lines in pyanaconda's `rpm_ostree/installation.py` are replaced by "Copying ROK OS to your disk. This takes 10 to 40 minutes, please wait…" / "ROK OS is copied. Finishing…"; the Fedora feedback QR code on the last page is hidden with CSS (`.feedback-section`). The build fails if Anaconda changes those strings.
+- Welcome: the city chosen on "Where are you?" also sets the time zone (`timedatectl set-timezone`, zone from the BBC locator result). New polkit rule `50-rok-timezone.rules`: the active local user may change only the time zone without a password, like on Windows; setting the clock still asks.
+- KRDC is no longer hidden: it shows in Start as "Remote Desktop Connection" (`25-desktop.sh`). Bazzite ships it; it costs nothing until opened.
+- Not changed: the user name is filled in from the full name (my VM test typed into both fields, which gave "tusertester"; a user who only types the full name gets a normal name).
+- Still open: Wi-Fi list inside Welcome's internet page (now a button opens KDE's network settings); date/time format choice in Welcome; "Detect my location" on the owner's laptop (probably no internet at that moment, to confirm).

@@ -326,7 +326,7 @@ class Welcome(Adw.ApplicationWindow):
         self.names = (["games", "done"] if games_only else ["weather"] if weather_only
                       else ["start", "internet", "pcname", "look", "browser", "apps", "weather", "games", "done"])
         self.online = False
-        self.place = None  # (name, country name, id, country code)
+        self.place = None  # (name, country name, id, country code, time zone)
         self.weather_confirmed = False
         self.search_seq = 0
         self.rows = {}
@@ -604,13 +604,13 @@ class Welcome(Adw.ApplicationWindow):
         units = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
         units.append(self.unit_row)
         box.append(units)
-        # Start with the city of the time zone chosen in the installer (Europe/Bucharest -> Bucharest),
-        # so most people only press Next.
+        # A PC installed earlier keeps its time zone: start with that city (Europe/Bucharest -> Bucharest).
+        # New installs are on UTC (the installer no longer asks): the user types the city or detects it.
         city = timezone_city()
         if city:
             self.search.set_text(city)
-        return self.page("Where are you?", "We picked your city from your time zone. Its weather shows "
-                         "next to the clock. Type another city to change it.", box)
+        return self.page("Where are you?", "Your city sets the clock to your time zone, and its weather "
+                         "shows next to the clock.", box)
 
     def on_search(self, entry):
         text = entry.get_text().strip()
@@ -713,7 +713,8 @@ class Welcome(Adw.ApplicationWindow):
     def on_place(self, loc, mark, confirm=False):
         for _loc, m in self.result_rows:
             m.set_visible(m is mark)
-        self.place = (loc["name"], loc.get("container", ""), loc["id"], loc.get("country", ""))
+        self.place = (loc["name"], loc.get("container", ""), loc["id"], loc.get("country", ""),
+                      loc.get("timezone", ""))
         self.unit_row.set_selected(1 if self.place[3] in FAHRENHEIT_COUNTRIES else 0)
         # The automatic pick is applied when the user moves on (Next); a click applies it at once.
         if confirm:
@@ -820,7 +821,8 @@ class Welcome(Adw.ApplicationWindow):
         """Point the taskbar weather (org.rokos.weather) at the chosen city; it updates at once."""
         if not self.place:
             return
-        name, country, pid, _ = self.place
+        name, country, pid = self.place[:3]
+        self.apply_timezone()
         js = """
 function setWeather(w) {
     w.currentConfigGroup = ["General"];
@@ -837,6 +839,19 @@ if (!found && panels().length > 0) setWeather(panels()[0].addWidget("org.rokos.w
 """ % {"pid": json.dumps(str(pid)), "display": json.dumps(f"{name}, {country}"),
        "fahrenheit": "true" if self.unit_row.get_selected() == 1 else "false"}
         plasma_script(js)
+
+    def apply_timezone(self):
+        """Set the system time zone from the chosen city (polkit allows it for the active user:
+        50-rok-timezone.rules). The clock then shows local time at once."""
+        zone = self.place[4] if self.place and len(self.place) > 4 else ""
+        if not zone or not os.path.isfile(os.path.join("/usr/share/zoneinfo", zone)):
+            return
+        try:
+            current = os.path.realpath("/etc/localtime").split("zoneinfo/", 1)[1]
+        except (IndexError, OSError):
+            current = ""
+        if current != zone:
+            run("timedatectl", "set-timezone", zone)
 
     def start_installs(self):
         if not self.online and getattr(self, "nm", None) is not None:

@@ -25,16 +25,9 @@ dnf5 -y install dracut-live livesys-scripts
 DRACUT_NO_XATTR=1 dracut -v --force --zstd --reproducible --no-hostonly \
     --add "dmsquash-live dmsquash-live-autooverlay" \
     "/usr/lib/modules/${kernel}/initramfs.img" "${kernel}"
-# Ventoy copies its boot hooks into /lib/dracut/hooks, but dracut 107+ keeps them in
-# /var/lib/dracut/hooks, so a Ventoy USB stick dropped into emergency mode ("/dev/ventoy does
-# not exist"). An extra cpio segment adds the old path as a link to the new one.
-dnf5 -y install cpio
-vt=$(mktemp -d)
-mkdir -p "${vt}/usr/lib/dracut"
-ln -s ../../../var/lib/dracut/hooks "${vt}/usr/lib/dracut/hooks"
-(cd "${vt}" && printf '%s\n' usr/lib/dracut/hooks | cpio --quiet -o -H newc --owner 0:0) \
-    >> "/usr/lib/modules/${kernel}/initramfs.img"
-rm -rf "${vt}"
+# Ventoy sticks: link the old dracut hooks path to the new one inside the initramfs
+# (reason in the script and in docs/DECISIONS.md, 2026-12-28).
+python3 /src/initrd-ventoy-link.py "/usr/lib/modules/${kernel}/initramfs.img"
 sed -i 's/^livesys_session=.*/livesys_session=kde/' /etc/sysconfig/livesys
 systemctl enable livesys.service livesys-late.service
 
@@ -72,9 +65,13 @@ default_partitioning =
 hidden_spokes =
     NetworkSpoke
     PasswordSpoke
+# Owner 2026-12-28: fewer installer pages. The time zone is set in Welcome from the city the
+# user picks. "Storage configuration" stays: it holds "Encrypt my data".
 hidden_webui_pages =
     root-password
     network
+    anaconda-screen-network
+    anaconda-screen-date-time
 
 [Localization]
 # No geolocation: it would send the PC's IP address to a lookup service (no telemetry).
@@ -82,6 +79,35 @@ use_geolocation = False
 EOF
 . /usr/lib/os-release
 echo "${NAME} ${VERSION_ID}" >/etc/system-release
+
+# Installer text a user sees (owner 2026-12-28): no Fedora feedback QR code on the last page, and
+# plain words instead of "Deployment starting: localhost/rok-os:testing" while the system is copied.
+webui=/usr/share/cockpit/anaconda-webui
+test -f "${webui}/index.css.gz"
+{ gzip -dc "${webui}/index.css.gz"; printf '\n.feedback-section{display:none!important}\n'; } | gzip -9n >"${webui}/index.css.gz.new"
+mv "${webui}/index.css.gz.new" "${webui}/index.css.gz"
+rm -f "${webui}/index.css"   # cockpit serves the .gz; a stale plain copy would win
+inst=$(ls /usr/lib64/python3*/site-packages/pyanaconda/modules/payloads/payload/rpm_ostree/installation.py)
+rm -f "$(dirname "${inst}")"/__pycache__/installation.*.pyc
+python3 - "${inst}" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+msg = 'Copying ROK OS to your disk. This takes 10 to 40 minutes, please wait…'
+pairs = [
+    ('_("Deployment starting: {}").format(ref)', f'"{msg}"'),
+    ('_("Bootc deployment in progress: {}").format(ref)', f'"{msg}"'),
+    ('_("Preparing deployment of {}").format(ref)', '"Preparing to copy ROK OS…"'),
+    ('_("Deployment complete: {}").format(ref)', '"ROK OS is copied. Finishing…"'),
+    ('_("Bootc deployment complete: {}").format(ref)', '"ROK OS is copied. Finishing…"'),
+]
+for old, new in pairs:
+    if old not in s:
+        sys.exit(f"installer text not found: {old}")
+    s = s.replace(old, new)
+open(p, "w").write(s)
+PY
+python3 -m py_compile "${inst}"
 
 SB_KEY=/etc/pki/akmods/certs/akmods-ublue.der   # public key that signs Bazzite's kernel
 test -f "${SB_KEY}"
@@ -128,6 +154,9 @@ df -h /var/tmp
 run0 --user=liveuser yad --timeout=0 --text-info --no-buttons --width=700 --height=450 \\
     --title="Installation failed" --text="The installation stopped. Please send a photo of this window to ROK IT." </tmp/anaconda.log
 %end
+
+# The date-and-time page is hidden: UTC until Welcome sets the user's city (and its time zone).
+timezone Etc/UTC --utc
 
 ostreecontainer --url=${PAYLOAD_REF} --transport=containers-storage --no-signature-verification
 %include /usr/share/anaconda/post-scripts/rok-post.ks

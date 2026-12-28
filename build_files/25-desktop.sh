@@ -114,7 +114,17 @@ hide_app org.kde.kfind.desktop                      "duplicate; search is in Dol
 hide_app org.kde.khelpcenter.desktop                "KDE handbook viewer"
 hide_app org.kde.kmenuedit.desktop                  "advanced; right-click Start > Edit Applications still opens it"
 hide_app org.kde.kwalletmanager.desktop             "advanced password-store manager"
-hide_app org.kde.krdc.desktop                       "remote desktop client; advanced"
+# KRDC stays in Start under its Windows name (owner 2026-12-28: "Remote Desktop Connection" was
+# missing from the program list). It costs nothing until it is opened.
+krdc=/usr/share/applications/org.kde.krdc.desktop
+if [[ -f "${krdc}" ]]; then
+    sed -i -e '/^Name\[/d' -e '/^GenericName\[/d' -e '/^Comment\[/d' \
+        -e '0,/^Name=/s|^Name=.*|Name=Remote Desktop Connection|' \
+        -e '0,/^Comment=/s|^Comment=.*|Comment=Connect to a Windows PC or server (RDP) or a VNC desktop|' "${krdc}"
+    grep -q '^Comment=' "${krdc}" ||
+        sed -i 's|^Name=Remote Desktop Connection$|&\nComment=Connect to a Windows PC or server (RDP) or a VNC desktop|' "${krdc}"
+    echo "25-desktop: shown as Remote Desktop Connection: org.kde.krdc.desktop"
+fi
 hide_app org.kde.krfb.desktop                       "desktop sharing server; security: not one click away"
 hide_app org.kde.kate.desktop                       "programmer's editor; KWrite is the simple text editor"
 hide_app com.gerbilsoft.rom-properties.rp-config.desktop "emulator ROM thumbnails settings"

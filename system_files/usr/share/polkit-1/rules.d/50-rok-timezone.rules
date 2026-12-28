@@ -1,0 +1,9 @@
+// ROK OS: the person at this PC can change the time zone without a password, like on Windows
+// (Welcome sets it from the city the user picks; the installer no longer asks, owner 2026-12-28).
+// Only the time zone, only for the active local session. Setting the clock itself still asks.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.timedate1.set-timezone" &&
+        subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});
