@@ -765,3 +765,8 @@ Checked 2026-12-16 (RDAP for .com/.org, whois.rotld.ro for .ro). Free: **rokos.r
 - Screen permission: `kde-authorized / remote-desktop / org.kde.krdpserver` is set in the portal's permission store, as KDE's own settings page does, so nobody has to press "Share" on the PC. Now also for the company policy.
 - "Someone is connected to this PC" message with **Disconnect and turn off** (`rok-remote-desktop-watch`, runs only while the server runs; every 3 s `ss` on port 3389).
 - Windows Environment moved from 127.0.0.1:3389 to 127.0.0.1:**33389**: KRdp listens on all addresses and could not start while Windows ran. Containers made before keep 3389 (`podman port` is asked).
+
+## 2026-12-28 — Welcome: network cable shown next to Wi-Fi (owner)
+
+- Owner: a desktop may have no Wi-Fi card, only a cable. The cable already connected by itself and the Wi-Fi list was hidden without an adapter, but the page did not say so.
+- "Connect to the internet" now has a "Network cable" row (libnm `DeviceEthernet`, virtual devices left out): connected / plugged in, connecting / plugged in but the router does not answer / not plugged in. The help text follows the hardware: cable only, cable and Wi-Fi, or no adapter at all (USB adapter or phone tethering). Without a Wi-Fi card the page shows a cable icon.

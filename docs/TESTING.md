@@ -335,3 +335,4 @@ Needs `/dev/kvm` (real PC with SVM/VT-x on, or the Hyper-V VM from `hyperv-iso-v
 3. From another PC on the network (`mstsc`, or `sdl-freerdp /v:<pc> /u:<user>`): the desktop shows with no question on the PC; after about 5 s the PC shows "Someone is connected to this PC". Wrong password or another user name → refused.
 4. "Disconnect and turn off" → session ends, port closed, rules gone, no password asked. Restart with it on → on again after sign-in.
 5. Windows Environment and Remote Desktop on at the same time: both work.
+6. **Welcome › Connect to the internet, PC with a cable only:** "Network cable: Connected" and no Wi-Fi list; pull the cable → "Not plugged in" within 3 s and the button says Skip; plug it in → Connected, Next. 2026-12-28: the four states were rendered with simulated adapters.

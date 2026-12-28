@@ -520,6 +520,10 @@ class Welcome(Adw.ApplicationWindow):
         more.connect("clicked", lambda *_: self.open_network_settings())
         self.net_row.add_suffix(more)
         group.add(self.net_row)
+        # Network cable (desktops often have no Wi-Fi card): plugged in or not, nothing to press.
+        self.cable_row = Adw.ActionRow(title="Network cable", visible=False)
+        self.cable_row.add_prefix(Gtk.Image(icon_name="network-wired-symbolic", pixel_size=32))
+        group.add(self.cable_row)
         # Wi-Fi list on the page itself, like Windows 11 setup: click a network, type its password.
         self.wifi_group = Adw.PreferencesGroup(title="Wi-Fi networks", visible=False)
         self.pw_group = Adw.PreferencesGroup(visible=False)
@@ -531,9 +535,9 @@ class Welcome(Adw.ApplicationWindow):
         self.pw_group.add(self.pw_row)
         self.wifi_note = Gtk.Label(wrap=True, xalign=0, visible=False)
         self.net_note = Gtk.Label(wrap=True, xalign=0, css_classes=["dim-label"], margin_top=6,
-                                  label="With a network cable it connects by itself. Without internet you can "
-                                        "skip: your apps can be installed later from Start › Welcome.")
+                                  label="")   # text: refresh_cable()
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_size_request(640, -1)   # same width with and without the note below
         for w in (group, self.wifi_group, self.pw_group, self.wifi_note, self.net_note):
             box.append(w)
         if self.nm is not None:
@@ -541,14 +545,18 @@ class Welcome(Adw.ApplicationWindow):
             self.nm.connect("notify::primary-connection", lambda *_: self.update_net())
         GLib.timeout_add_seconds(3, self.poll_net)
         self.update_net()
+        self.refresh_cable()
         self.wifi_scan()
+        wifi = self.wifi_device() is not None
         return self.page("Connect to the internet", "Your apps are downloaded from the internet. Connect now "
-                         "with a cable or Wi-Fi.", box, icon="network-wireless-symbolic")
+                         + ("with a cable or Wi-Fi." if wifi else "with a network cable."), box,
+                         icon="network-wireless-symbolic" if wifi else "network-wired-symbolic")
 
     def poll_net(self):
         # NetworkManager re-checks the internet by itself (a forced re-check needs an administrator);
         # this only reads its current answer.
         self.update_net()
+        self.refresh_cable()
         self.refresh_wifi()
         self.poll_count = getattr(self, "poll_count", 0) + 1
         if self.poll_count % 5 == 0 and self.name() == "internet":
@@ -558,6 +566,43 @@ class Welcome(Adw.ApplicationWindow):
     @staticmethod
     def open_network_settings():
         subprocess.Popen(["kcmshell6", "kcm_networkmanagement"], start_new_session=True)
+
+    # ---------- cable ----------
+    def cable_state(self):
+        """(is there a cable socket, text for the row). USB adapters count too; virtual devices do not."""
+        if self.nm is None:
+            return False, ""
+        NM, st = self.NM, self.NM.DeviceState
+        devs = [d for d in self.nm.get_devices() if isinstance(d, NM.DeviceEthernet)
+                and d.get_state() != st.UNMANAGED and not d.is_software()]
+        if not devs:
+            return False, ""
+        states = [d.get_state() for d in devs]
+        if st.ACTIVATED in states:
+            return True, "Connected"
+        if any(st.PREPARE <= x <= st.SECONDARIES for x in states):
+            return True, "Plugged in, connecting…"
+        if any(d.get_carrier() for d in devs):
+            return True, "Plugged in, but the router does not answer. Check the router or try another cable."
+        return True, "Not plugged in. Plug it in and it connects by itself."
+
+    def refresh_cable(self):
+        there, text = self.cable_state()
+        self.cable_row.set_visible(there)
+        self.cable_row.set_subtitle(text)
+        wifi = self.wifi_device() is not None
+        if there and not wifi:
+            note = "This PC has no Wi-Fi adapter, so use a network cable. "
+        elif there:
+            note = "Use a network cable or pick a Wi-Fi network. "
+        elif wifi:
+            note = ""
+        else:
+            note = ("No network adapter was found. A USB network adapter, or a phone connected with a USB cable "
+                    "(USB tethering), also works. ")
+        self.net_note.set_label(note + "Without internet you can skip: your apps can be installed later from "
+                                       "Start › Welcome.")
+        self.net_note.set_visible(not self.online)
 
     # ---------- Wi-Fi ----------
     def wifi_device(self):
