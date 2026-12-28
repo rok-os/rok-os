@@ -257,6 +257,7 @@ Build: `tools/pc-build.sh`, then `wsl -d FedoraLinux-45 -u root -- bash /mnt/c/p
    **2026-12-28:** Ventoy 1.1.16 (owner's stick) fails with the ISO as built; Ventoy 1.1.18+ ("Fix Fedora 45 beta boot issue") boots it. The link inside the initramfs zstd stream (`initrd-ventoy-link.py`) is for older Ventoy versions — test it with Ventoy 1.1.16.
 9. Installer pages (2026-12-28): Welcome → Installation method → Storage configuration → Create account → Review; **no Date and time page**. While copying, the progress text reads "Copying ROK OS to your disk. This takes 10 to 40 minutes, please wait…", never `localhost/rok-os:testing`. The last page has no Fedora feedback QR code.
 10. Installed system: Welcome → "Where are you?" → type "Bucharest" → Next: `timedatectl` shows `Europe/Bucharest` with no password asked, the taskbar clock shows local time. Start → "Remote Desktop Connection" is there without ticking it in Welcome.
+11. Welcome (2026-12-28), laptop without a cable: "Connect to the internet" lists the Wi-Fi networks; click yours, type a wrong password → "The password is wrong", type the right one → "Connected to …" and Next. On "Where are you?": "Detect my location" with Wi-Fi on finds the city (not only a 25 km guess); unplugged and no Wi-Fi it says "No internet connection". The "Date and time" row shows today as 28/12/2026 14:30 by default; after Next the taskbar clock shows DD/MM/YYYY and 24 h, File Explorer after sign-out/in.
 
 ## 3q. Windows Environment (2026-12-16)
 

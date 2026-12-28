@@ -86,6 +86,15 @@ def apply_region(date_fmt):
         return None
 
 
+def save_and_apply(date_fmt, time_fmt):
+    """Save the formats and apply them (clock now, other apps at the next sign-in). Returns
+    (clock updated now, region set)."""
+    os.makedirs(os.path.dirname(CONF), exist_ok=True)
+    with open(CONF, "w") as f:
+        json.dump({"date": date_fmt, "time": time_fmt}, f)
+    return apply_clock(date_fmt, time_fmt), apply_region(date_fmt)
+
+
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Date and time formats", default_width=560, default_height=440)
@@ -140,11 +149,7 @@ class Window(Adw.ApplicationWindow):
         if not d or not t:
             self.status.set_text("Type a date and a time format.")
             return
-        os.makedirs(os.path.dirname(CONF), exist_ok=True)
-        with open(CONF, "w") as f:
-            json.dump({"date": d, "time": t}, f)
-        ok = apply_clock(d, t)
-        region = apply_region(d)
+        ok, region = save_and_apply(d, t)
         msg = "Applied to the taskbar clock." if ok else "Saved. The taskbar clock is updated at the next sign-in."
         if region:
             msg += (" File Explorer and other apps use the same day/month/year order after you sign out "
@@ -161,4 +166,8 @@ class App(Adw.Application):
 
 
 if __name__ == "__main__":
+    # rok-formats --apply DATE TIME: used by Welcome (no window).
+    if len(sys.argv) == 4 and sys.argv[1] == "--apply":
+        save_and_apply(sys.argv[2], sys.argv[3])
+        sys.exit(0)
     sys.exit(App().run(sys.argv))

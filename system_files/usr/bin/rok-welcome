@@ -11,6 +11,7 @@ import random
 import subprocess
 import sys
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -29,6 +30,15 @@ INSTALLER = "/usr/libexec/rok/rok-install-apps"
 LOCATOR = "https://open.live.bbc.co.uk/locator/locations?s={}&format=json"
 LOCATOR_GEO = "https://open.live.bbc.co.uk/locator/locations?la={:.3f}&lo={:.3f}&format=json"
 GEOCLUE_AGENT = "/usr/libexec/geoclue-2.0/demos/agent"
+# The location service Fedora's GeoClue already uses (/etc/geoclue/conf.d/99-beacondb.conf). Asked
+# directly, once, only when the user presses "Detect my location".
+BEACONDB = "https://api.beacondb.net/v1/geolocate"
+FORMATS = "/usr/bin/rok-formats"
+FORMATS_CONF = os.path.join(CONFIG, "formats")
+# Date and time formats offered in Welcome (Qt patterns, as in rok-formats). The first is the default
+# outside the US (owner 2026-12-28: DD/MM/YYYY and HH:mm).
+DATE_TIME = [("dd/MM/yyyy", "HH:mm"), ("dd.MM.yyyy", "HH:mm"), ("MM/dd/yyyy", "h:mm AP"), ("yyyy-MM-dd", "HH:mm")]
+US_FORMAT = 2
 APPROX_METRES = 5000  # worse than this (IP-based, no Wi-Fi) = only a suggestion, never chosen automatically
 FAHRENHEIT_COUNTRIES = {"US", "LR", "MM", "BS", "BZ", "KY", "PW", "FM", "MH"}
 
@@ -220,8 +230,65 @@ def timezone_city():
     return "" if city in ("UTC", "GMT", "Universal", "Zulu") or city.startswith("Etc") else city
 
 
+def nm_client():
+    """NetworkManager client (libnm), or (None, None) without it."""
+    try:
+        gi.require_version("NM", "1.0")
+        from gi.repository import NM
+        return NM, NM.Client.new(None)
+    except (ValueError, ImportError, GLib.Error):
+        return None, None
+
+
+def ssid_text(ap):
+    raw = ap.get_ssid() if ap else None
+    if raw is None:
+        return ""
+    data = raw.get_data() or b""
+    return data.decode("utf-8", "replace").strip("\0").strip()
+
+
+def nearby_wifi(NM, client):
+    """Nearby Wi-Fi access points for a location lookup (main thread: libnm is not thread-safe).
+    Networks whose name ends in _nomap asked not to be used for location and are left out."""
+    if client is None:
+        return []
+    aps = []
+    for dev in client.get_devices():
+        if not isinstance(dev, NM.DeviceWifi):
+            continue
+        for ap in dev.get_access_points():
+            bssid = (ap.get_bssid() or "").lower()
+            if not bssid or ssid_text(ap).endswith("_nomap"):
+                continue
+            # libnm gives 0-100 %; the service wants dBm (NetworkManager maps -100..-50 dBm to 0..100 %).
+            aps.append({"macAddress": bssid, "signalStrength": int(ap.get_strength() / 2 - 100)})
+    return aps
+
+
+def locate_beacondb(aps):
+    """(lat, lon, accuracy in metres), None if not found, or "offline"."""
+    body = {"considerIp": True}
+    if len(aps) >= 2:   # the service needs at least two access points; else it uses the IP address
+        body["wifiAccessPoints"] = aps
+    req = urllib.request.Request(BEACONDB, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "User-Agent": "rok-welcome"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.load(r)
+    except urllib.error.HTTPError:
+        return None   # 404: not found
+    except (OSError, ValueError):
+        return "offline"
+    loc = data.get("location") or {}
+    if "lat" not in loc or "lng" not in loc:
+        return None
+    return loc["lat"], loc["lng"], float(data.get("accuracy") or 1e9)
+
+
 def locate():
     """Ask GeoClue (the system location service) once; returns (lat, lon, accuracy in metres) or None.
+    Used only when the direct lookup (locate_beacondb) gives nothing.
     KDE has no GeoClue agent, so the stock one runs only for this request and is stopped after;
     /etc/geoclue/conf.d/90-rok-welcome.conf allows only this app."""
     agent = None
@@ -331,6 +398,10 @@ class Welcome(Adw.ApplicationWindow):
         self.search_seq = 0
         self.rows = {}
         self.status_rows = {}
+        self.NM, self.nm = nm_client()
+        self.wifi_sig = None
+        self.wifi_rows = []
+        self.wifi_target = None   # SSID waiting for its password
 
         self.css = Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_display(self.get_display(), self.css,
@@ -387,9 +458,11 @@ class Welcome(Adw.ApplicationWindow):
 
     def go(self, step):
         i = self.index() + step
-        if step > 0 and self.name() == "weather" and self.place:
-            self.weather_confirmed = True
-            self.apply_weather()
+        if step > 0 and self.name() == "weather":
+            if self.place:
+                self.weather_confirmed = True
+                self.apply_weather()
+            self.apply_formats()
         if step > 0 and self.names == ["weather"]:  # "Change city…" from the taskbar weather
             self.close()
             return
@@ -442,27 +515,33 @@ class Welcome(Adw.ApplicationWindow):
         self.net_row = Adw.ActionRow(title="Checking the connection…", use_markup=False)
         self.net_icon = Gtk.Image(icon_name="network-wired-disconnected-symbolic", pixel_size=32)
         self.net_row.add_prefix(self.net_icon)
-        wifi = Gtk.Button(label="Choose a Wi-Fi network…", valign=Gtk.Align.CENTER)
-        wifi.connect("clicked", lambda *_: subprocess.Popen(["kcmshell6", "kcm_networkmanagement"],
-                                                            start_new_session=True))
-        self.net_row.add_suffix(wifi)
+        more = Gtk.Button(label="Network settings…", valign=Gtk.Align.CENTER,
+                          tooltip_text="Hidden networks, company (802.1X) Wi-Fi, VPN and other settings")
+        more.connect("clicked", lambda *_: self.open_network_settings())
+        self.net_row.add_suffix(more)
         group.add(self.net_row)
+        # Wi-Fi list on the page itself, like Windows 11 setup: click a network, type its password.
+        self.wifi_group = Adw.PreferencesGroup(title="Wi-Fi networks", visible=False)
+        self.pw_group = Adw.PreferencesGroup(visible=False)
+        self.pw_row = Adw.PasswordEntryRow(title="Wi-Fi password")
+        self.pw_row.connect("entry-activated", lambda *_: self.wifi_connect_with_password())
+        connect = Gtk.Button(label="Connect", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+        connect.connect("clicked", lambda *_: self.wifi_connect_with_password())
+        self.pw_row.add_suffix(connect)
+        self.pw_group.add(self.pw_row)
+        self.wifi_note = Gtk.Label(wrap=True, xalign=0, visible=False)
         self.net_note = Gtk.Label(wrap=True, xalign=0, css_classes=["dim-label"], margin_top=6,
                                   label="With a network cable it connects by itself. Without internet you can "
                                         "skip: your apps can be installed later from Start › Welcome.")
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        box.append(group)
-        box.append(self.net_note)
-        try:
-            gi.require_version("NM", "1.0")
-            from gi.repository import NM
-            self.nm = NM.Client.new(None)
+        for w in (group, self.wifi_group, self.pw_group, self.wifi_note, self.net_note):
+            box.append(w)
+        if self.nm is not None:
             self.nm.connect("notify::connectivity", lambda *_: self.update_net())
             self.nm.connect("notify::primary-connection", lambda *_: self.update_net())
-        except (ValueError, ImportError, GLib.Error):
-            self.nm = None
         GLib.timeout_add_seconds(3, self.poll_net)
         self.update_net()
+        self.wifi_scan()
         return self.page("Connect to the internet", "Your apps are downloaded from the internet. Connect now "
                          "with a cable or Wi-Fi.", box, icon="network-wireless-symbolic")
 
@@ -470,7 +549,206 @@ class Welcome(Adw.ApplicationWindow):
         # NetworkManager re-checks the internet by itself (a forced re-check needs an administrator);
         # this only reads its current answer.
         self.update_net()
+        self.refresh_wifi()
+        self.poll_count = getattr(self, "poll_count", 0) + 1
+        if self.poll_count % 5 == 0 and self.name() == "internet":
+            self.wifi_scan()   # a fresh scan every 15 s while the page is open
         return self.name() in ("start", "internet")   # stop polling once past this page
+
+    @staticmethod
+    def open_network_settings():
+        subprocess.Popen(["kcmshell6", "kcm_networkmanagement"], start_new_session=True)
+
+    # ---------- Wi-Fi ----------
+    def wifi_device(self):
+        if self.nm is None:
+            return None
+        devs = [d for d in self.nm.get_devices() if isinstance(d, self.NM.DeviceWifi)
+                and d.get_state() != self.NM.DeviceState.UNMANAGED]
+        return devs[0] if devs else None
+
+    def wifi_scan(self):
+        dev = self.wifi_device()
+        if dev is not None:
+            dev.request_scan_async(None, lambda d, res, _u: self.scan_done(d, res), None)
+        self.refresh_wifi()
+
+    def scan_done(self, dev, res):
+        try:
+            dev.request_scan_finish(res)
+        except GLib.Error:
+            pass   # "scanning not allowed now" (e.g. just after a scan): the cached list is used
+        self.refresh_wifi()
+
+    def ap_security(self, ap):
+        """open | owe | psk | sae | enterprise | wep"""
+        sec_flags = getattr(self.NM, "80211ApSecurityFlags")
+        sec = ap.get_wpa_flags() | ap.get_rsn_flags()
+        if sec & sec_flags.KEY_MGMT_802_1X:
+            return "enterprise"
+        if sec & sec_flags.KEY_MGMT_PSK:
+            return "psk"
+        if sec & sec_flags.KEY_MGMT_SAE:
+            return "sae"
+        if sec & sec_flags.KEY_MGMT_OWE:
+            return "owe"
+        if ap.get_flags() & getattr(self.NM, "80211ApFlags").PRIVACY:
+            return "wep"
+        return "open"
+
+    def best_aps(self, dev):
+        best = {}
+        for ap in dev.get_access_points():
+            ssid = ssid_text(ap)
+            if ssid and (ssid not in best or ap.get_strength() > best[ssid].get_strength()):
+                best[ssid] = ap
+        return best
+
+    def refresh_wifi(self):
+        dev = self.wifi_device()
+        self.wifi_group.set_visible(dev is not None)
+        if dev is None:
+            return False
+        active = ssid_text(dev.get_active_access_point())
+        best = self.best_aps(dev)
+        aps = sorted(best.values(), key=lambda a: (ssid_text(a) != active, -a.get_strength()))[:12]
+        sig = [(ssid_text(a), a.get_strength() // 25, ssid_text(a) == active, self.ap_security(a) != "open")
+               for a in aps]
+        if sig == self.wifi_sig:
+            return False
+        self.wifi_sig = sig
+        for row in self.wifi_rows:
+            self.wifi_group.remove(row)
+        self.wifi_rows = []
+        if not aps:
+            row = Adw.ActionRow(title="Looking for Wi-Fi networks…")
+            row.add_prefix(Adw.Spinner())
+            self.wifi_rows.append(row)
+        for ssid, level, connected, secured in sig:
+            row = Adw.ActionRow(title=ssid, use_markup=False, activatable=not connected,
+                                subtitle="Connected" if connected else "Secured" if secured else "Open network")
+            strength = ("weak", "ok", "good", "excellent")[min(level, 3)]
+            row.add_prefix(Gtk.Image(icon_name=f"network-wireless-signal-{strength}-symbolic"))
+            if connected:
+                row.add_suffix(Gtk.Image(icon_name="object-select-symbolic"))
+            elif secured:
+                row.add_suffix(Gtk.Image(icon_name="channel-secure-symbolic", tooltip_text="Needs a password"))
+            row.connect("activated", lambda _r, s=ssid: self.wifi_pick(s))
+            self.wifi_rows.append(row)
+        for row in self.wifi_rows:
+            self.wifi_group.add(row)
+        return False
+
+    def wifi_status(self, text, error=False):
+        self.wifi_note.set_label(text)
+        self.wifi_note.set_visible(bool(text))
+        self.wifi_note.set_css_classes(["error"] if error else ["dim-label"])
+
+    def saved_wifi(self, ssid):
+        out = []
+        for con in self.nm.get_connections():
+            s = con.get_setting_wireless()
+            if s is not None and s.get_ssid() is not None and \
+                    (s.get_ssid().get_data() or b"").decode("utf-8", "replace") == ssid:
+                out.append(con)
+        return out
+
+    def wifi_pick(self, ssid):
+        dev = self.wifi_device()
+        ap = self.best_aps(dev).get(ssid) if dev else None
+        if ap is None:
+            return
+        sec = self.ap_security(ap)
+        self.pw_group.set_visible(False)
+        saved = self.saved_wifi(ssid)
+        if saved:   # known network: use the saved password; if it fails, the password is asked for
+            self.wifi_status(f"Connecting to {ssid}…")
+            self.nm.activate_connection_async(saved[0], dev, ap.get_path(), None,
+                                              lambda c, res, _u: self.wifi_started(c, res, ssid, False, True), None)
+        elif sec in ("open", "owe"):
+            self.wifi_connect(ssid, None)
+        elif sec in ("psk", "sae"):
+            self.ask_password(ssid)
+        else:
+            self.wifi_status(f"{ssid} needs more than a password (a company or older network). "
+                             "Set it up in Network settings.")
+            self.open_network_settings()
+
+    def ask_password(self, ssid, wrong=False):
+        self.wifi_target = ssid
+        self.pw_row.set_title(f"Password for {ssid}")
+        self.pw_row.set_text("")
+        self.pw_group.set_visible(True)
+        self.pw_row.grab_focus()
+        self.wifi_status("The password is wrong. Type it again." if wrong else
+                         "Type the Wi-Fi password, then press Connect.", error=wrong)
+
+    def wifi_connect_with_password(self):
+        password = self.pw_row.get_text()
+        if self.wifi_target is None:
+            return
+        if not 8 <= len(password) <= 63:
+            self.wifi_status("A Wi-Fi password has 8 to 63 characters.", error=True)
+            return
+        # A saved copy with a wrong password would be tried again: replace it.
+        for con in self.saved_wifi(self.wifi_target):
+            con.delete_async(None, None, None)
+        self.wifi_connect(self.wifi_target, password)
+
+    def wifi_connect(self, ssid, password):
+        NM = self.NM
+        dev = self.wifi_device()
+        ap = self.best_aps(dev).get(ssid) if dev else None
+        if ap is None:
+            self.wifi_status(f"{ssid} is out of range now.", error=True)
+            return
+        sec = self.ap_security(ap)
+        con = NM.SimpleConnection.new()
+        s_wifi = NM.SettingWireless.new()
+        s_wifi.set_property(NM.SETTING_WIRELESS_SSID, ap.get_ssid())
+        con.add_setting(s_wifi)
+        if sec != "open":
+            s_sec = NM.SettingWirelessSecurity.new()
+            s_sec.set_property(NM.SETTING_WIRELESS_SECURITY_KEY_MGMT, {"psk": "wpa-psk"}.get(sec, sec))
+            if password is not None:
+                s_sec.set_property(NM.SETTING_WIRELESS_SECURITY_PSK, password)
+            con.add_setting(s_sec)
+        self.pw_group.set_visible(False)
+        self.wifi_status(f"Connecting to {ssid}…")
+        # NetworkManager fills in the rest from the network itself (as nmcli does).
+        self.nm.add_and_activate_connection_async(con, dev, ap.get_path(), None,
+                                                  lambda c, res, _u: self.wifi_started(c, res, ssid, password is not None, False),
+                                                  None)
+
+    def wifi_started(self, client, res, ssid, with_password, saved):
+        try:
+            ac = (client.activate_connection_finish(res) if saved else client.add_and_activate_connection_finish(res))
+        except GLib.Error as e:
+            self.wifi_status(f"Could not connect to {ssid}: {e.message}", error=True)
+            return
+        if ac is None:
+            return
+        state = self.NM.ActiveConnectionState
+
+        def changed(ac, st, _reason):
+            if st == state.ACTIVATED:
+                self.wifi_target = None
+                self.wifi_status(f"Connected to {ssid}.")
+                self.wifi_sig = None
+                self.refresh_wifi()
+                self.update_net()
+            elif st == state.DEACTIVATED:
+                con = ac.get_connection()
+                if not saved and con is not None:
+                    con.delete_async(None, None, None)   # do not keep a network that never connected
+                if with_password or saved:
+                    self.ask_password(ssid, wrong=True)
+                else:
+                    self.wifi_status(f"Could not connect to {ssid}.", error=True)
+
+        ac.connect("state-changed", changed)
+        if ac.get_state() in (state.ACTIVATED, state.DEACTIVATED):
+            changed(ac, ac.get_state(), 0)
 
     def update_net(self):
         online, how = False, ""
@@ -590,8 +868,9 @@ class Welcome(Adw.ApplicationWindow):
         self.search.set_hexpand(True)
         row.append(self.search)
         self.detect = Gtk.Button(label="Detect my location", icon_name="find-location-symbolic",
-                                 tooltip_text="Uses your internet connection and nearby Wi-Fi to find your city. "
-                                              "Location access is switched off again right after.")
+                                 tooltip_text="Sends the nearby Wi-Fi networks (not their names) to BeaconDB, a free "
+                                              "location service, once, to find your city. Nothing is sent until "
+                                              "you press this button.")
         self.detect.set_child(Adw.ButtonContent(icon_name="find-location-symbolic", label="Detect my location"))
         self.detect.connect("clicked", self.on_detect)
         row.append(self.detect)
@@ -603,6 +882,21 @@ class Welcome(Adw.ApplicationWindow):
         self.unit_row.connect("notify::selected", lambda *_: self.weather_confirmed and self.apply_weather())
         units = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
         units.append(self.unit_row)
+        # Date and time format, shown as today's date (first Welcome only; later: Start › Date and time formats).
+        self.format_row = None
+        if self.names != ["weather"]:
+            now = GLib.DateTime.new_now_local()
+            labels = []
+            for d, t in DATE_TIME:
+                day = now.format({"dd/MM/yyyy": "%d/%m/%Y", "dd.MM.yyyy": "%d.%m.%Y", "MM/dd/yyyy": "%m/%d/%Y",
+                                  "yyyy-MM-dd": "%Y-%m-%d"}[d])
+                labels.append(f"{day}   {now.format('%-I:%M %p' if 'AP' in t else '%H:%M')}")
+            self.format_row = Adw.ComboRow(title="Date and time", model=Gtk.StringList.new(labels),
+                                           subtitle="How the clock and File Explorer show dates")
+            self.format_row.set_selected(self.saved_format())
+            self.format_chosen = False
+            self.format_row.connect("notify::selected", lambda *_: setattr(self, "format_chosen", True))
+            units.append(self.format_row)
         box.append(units)
         # A PC installed earlier keeps its time zone: start with that city (Europe/Bucharest -> Bucharest).
         # New installs are on UTC (the installer no longer asks): the user types the city or detects it.
@@ -638,9 +932,16 @@ class Welcome(Adw.ApplicationWindow):
         self.search_seq += 1
         seq = self.search_seq
 
+        aps = nearby_wifi(self.NM, self.nm)   # here: libnm only on the main thread
+
         def worker():
             found = None
-            coords = locate()
+            coords = locate_beacondb(aps)
+            if coords == "offline":
+                GLib.idle_add(self.detect_done, seq, None, False, 1e9, True)
+                return
+            if coords is None:
+                coords = locate()   # GeoClue, in case the direct lookup has nothing
             if coords:
                 try:
                     url = LOCATOR_GEO.format(coords[0], coords[1])
@@ -654,15 +955,17 @@ class Welcome(Adw.ApplicationWindow):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def detect_done(self, seq, found, located, accuracy=1e9):
+    def detect_done(self, seq, found, located, accuracy=1e9, offline=False):
         self.detect.set_sensitive(True)
         self.detect.set_child(Adw.ButtonContent(icon_name="find-location-symbolic", label="Detect my location"))
         if not located:
             while (child := self.results.get_first_child()) is not None:
                 self.results.remove(child)
             self.result_rows = []
-            self.results.append(Adw.ActionRow(title="Your location could not be found",
-                                              subtitle="Type your city instead."))
+            self.results.append(Adw.ActionRow(
+                title="No internet connection" if offline else "Your location could not be found",
+                subtitle="Finding your location needs the internet: connect on the previous page, or type your "
+                         "city above." if offline else "Type your city above."))
             self.results.set_visible(True)
             return False
         # Without Wi-Fi, GeoClue only knows the internet provider's location (owner 2026-12-16: "it puts
@@ -716,6 +1019,9 @@ class Welcome(Adw.ApplicationWindow):
         self.place = (loc["name"], loc.get("container", ""), loc["id"], loc.get("country", ""),
                       loc.get("timezone", ""))
         self.unit_row.set_selected(1 if self.place[3] in FAHRENHEIT_COUNTRIES else 0)
+        if self.format_row is not None and not self.format_chosen and not os.path.exists(FORMATS_CONF):
+            self.format_row.set_selected(US_FORMAT if self.place[3] == "US" else 0)
+            self.format_chosen = False   # still the automatic pick: a later city may change it
         # The automatic pick is applied when the user moves on (Next); a click applies it at once.
         if confirm:
             self.weather_confirmed = True
@@ -852,6 +1158,23 @@ if (!found && panels().length > 0) setWeather(panels()[0].addWidget("org.rokos.w
             current = ""
         if current != zone:
             run("timedatectl", "set-timezone", zone)
+
+    @staticmethod
+    def saved_format():
+        """Index in DATE_TIME of the saved formats (Start › Date and time formats), else 0."""
+        try:
+            with open(FORMATS_CONF) as f:
+                saved = json.load(f)
+            return DATE_TIME.index((saved.get("date"), saved.get("time")))
+        except (OSError, ValueError, AttributeError):
+            return 0
+
+    def apply_formats(self):
+        """Taskbar clock now; File Explorer and other apps after the next sign-in (rok-formats)."""
+        if self.format_row is None or not os.access(FORMATS, os.X_OK):
+            return
+        d, t = DATE_TIME[self.format_row.get_selected()]
+        subprocess.Popen([FORMATS, "--apply", d, t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def start_installs(self):
         if not self.online and getattr(self, "nm", None) is not None:
