@@ -3,26 +3,34 @@
 # button to end it. Runs only while KDE's RDP server runs (rok-remote-desktop-watch.service).
 set -uo pipefail
 USERPART=/usr/libexec/rok/rok-remote-desktop-user
-declare -A seen=() told=()
+declare -A seen=() told=()   # told: address -> process that shows its message (killing it closes the message)
 
 tell() {
     local act
-    act=$(notify-send --app-name="Remote Desktop" --icon=preferences-system-network-remote --urgency=critical \
+    local out; out=$(mktemp)
+    notify-send --app-name="Remote Desktop" --icon=preferences-system-network-remote --urgency=critical \
         --action=off="Disconnect and turn off" --action=keep="OK" \
-        "Someone is connected to this PC" "$1 can see and control your screen through Remote Desktop.")
+        "Someone is connected to this PC" "$1 can see and control your screen through Remote Desktop." >"${out}" &
+    local pid=$!
+    # The other PC left: take the message off the screen. (Service stop: KillSignal=SIGINT does it.)
+    trap 'kill -INT "${pid}" 2>/dev/null; rm -f "${out}"; exit 0' TERM
+    wait "${pid}"; act=$(<"${out}"); rm -f "${out}"
     # Its own unit: turning Remote Desktop off also stops this service.
     [[ "${act}" == off ]] && systemd-run --user --quiet --collect "${USERPART}" off
 }
 
+trap 'exit 0' INT
 while sleep 3; do
     declare -A now=()
     while IFS= read -r ip; do
         [[ -n "${ip}" ]] || continue
         now[${ip}]=1
         # Twice in a row (3 s): a real session, not a wrong password or a port check.
-        if [[ -n "${seen[${ip}]:-}" && -z "${told[${ip}]:-}" ]]; then told[${ip}]=1; tell "${ip}" & fi
+        if [[ -n "${seen[${ip}]:-}" && -z "${told[${ip}]:-}" ]]; then tell "${ip}" & told[${ip}]=$!; fi
     done < <("${USERPART}" peers)
-    for ip in "${!told[@]}"; do [[ -n "${now[${ip}]:-}" ]] || unset "told[${ip}]"; done
+    for ip in "${!told[@]}"; do
+        [[ -n "${now[${ip}]:-}" ]] || { kill "${told[${ip}]}" 2>/dev/null; unset "told[${ip}]"; }
+    done
     seen=(); for ip in "${!now[@]}"; do seen[${ip}]=1; done
     unset now
 done

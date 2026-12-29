@@ -155,10 +155,11 @@ wait_ready() {   # up to 4 minutes for Windows to answer on RDP
 }
 
 rdp() {   # rdp <freerdp args...>; credentials via the environment, never on the command line
-    local pw; pw=$(cfg PASSWORD)
-    ROK_RDP_ARGS="/v:127.0.0.1:$(rdp_port) /u:rok /p:${pw} /cert:tofu" \
-        xfreerdp /args-from:env:ROK_RDP_ARGS +clipboard /sound:sys:pulse /dynamic-resolution \
-        /wm-class:rok-winenv -wallpaper "$@" >>"${DIR}/rdp.log" 2>&1
+    local pw args; pw=$(cfg PASSWORD)
+    # FreeRDP takes one argument per line here, and refuses any other argument next to /args-from.
+    args=$(printf '%s\n' "/v:127.0.0.1:$(rdp_port)" /u:rok "/p:${pw}" /cert:tofu \
+        +clipboard /sound:sys:pulse /dynamic-resolution /wm-class:rok-winenv -wallpaper "$@")
+    ROK_RDP_ARGS="${args}" xfreerdp /args-from:env:ROK_RDP_ARGS >>"${DIR}/rdp.log" 2>&1
 }
 
 ensure_running() {

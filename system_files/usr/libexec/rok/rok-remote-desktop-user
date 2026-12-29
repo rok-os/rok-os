@@ -67,13 +67,12 @@ on)
     echo "The Remote Desktop server did not start, so it was turned off again. If the Windows Environment is open, close it and try again." >&2
     exit 6 ;;
 off)
-    # The server goes last: the "connected" message (rok-remote-desktop-watch) stops together with it.
     systemctl --user disable -q "${UNIT}"
     if [[ -e "${FLAG}" ]]; then echo "Your company turned Remote Desktop on for this PC." >&2; exit 7; fi
-    cfg SystemUserEnabled false
-    pkexec "${HELPER}" off >/dev/null; rc=$?
+    # Server first: whoever is connected is out at once, then the firewall closes.
     systemctl --user stop "${UNIT}"
-    exit "${rc}" ;;
+    cfg SystemUserEnabled false
+    pkexec "${HELPER}" off >/dev/null; exit $? ;;
 status)
     systemctl --user is-enabled -q "${UNIT}" 2>/dev/null && echo enabled=yes || echo enabled=no
     systemctl --user is-active -q "${UNIT}" && echo running=yes || echo running=no

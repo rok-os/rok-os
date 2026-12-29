@@ -5,6 +5,8 @@ PartOf=app-org.kde.krdpserver.service
 
 [Service]
 ExecStart=/usr/libexec/rok/rok-remote-desktop-watch
+# notify-send takes its message off the screen on SIGINT, not on SIGTERM.
+KillSignal=SIGINT
 Restart=on-failure
 Slice=background.slice
 
